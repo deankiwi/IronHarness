@@ -1,0 +1,8 @@
+{
+  "name": "pi-cage",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": { "cage": "bin/cage.js" },
+  "scripts": { "test": "node --test test/" },
+  "engines": { "node": ">=22.19" }
+}
