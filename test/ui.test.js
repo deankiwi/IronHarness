@@ -9,6 +9,9 @@ import { createStore, cagePaths } from '../src/core/store.js';
 import { create as createUI } from '../src/ui/index.js';
 
 let home, store, ui, base, token, proxy, decided;
+// Same shape as src/mcp listTools().
+const TOOLS = [{ name: 'fs__read', server: 'fs', tool: 'read', description: '', server_enabled: false,
+                 tool_enabled: false, enabled: false, connected: false }];
 
 before(async () => {
   home = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-cage-ui-'));
@@ -20,7 +23,7 @@ before(async () => {
     listPending: () => [{ id: 'p1', host: 'github.com', port: 443, ts: 1 }],
     decide: (id, action, opts) => { decided = { id, action, opts }; return id === 'p1'; },
   });
-  ui = createUI({ store, paths, proxy, port: 0, extras: { mcp: { listTools: async () => ({ fs: [{ name: 'read' }] }) } } });
+  ui = createUI({ store, paths, proxy, port: 0, extras: { mcp: { listTools: () => TOOLS } } });
   await ui.start();
   base = `http://127.0.0.1:${ui.port}`;
   token = store.token();
@@ -72,7 +75,7 @@ test('state includes pending and tools', async () => {
   const r = await req('GET', '/api/state', { headers: cookie() });
   assert.equal(r.status, 200);
   assert.equal(r.json.pending[0].host, 'github.com');
-  assert.deepEqual(r.json.tools, { fs: [{ name: 'read' }] });
+  assert.deepEqual(r.json.tools, TOOLS);
 });
 
 test('policy editing via API', async () => {
@@ -135,4 +138,33 @@ test('log tail and SSE events', async () => {
     r.on('error', e => { if (e.code !== 'ECONNRESET') reject(e); });
   });
   assert.match(got, /x\.com/);
+});
+
+test('lan mode accepts configured LAN host, still needs token', async () => {
+  const lanUi = createUI({ store, paths: store.paths, port: 0, lan: true, allowHosts: ['cagepi.local', '192.168.1.50'] });
+  await lanUi.start();
+  try {
+    const get = headers => new Promise((res, rej) => http.get({ host: '127.0.0.1', port: lanUi.port, path: '/api/state', headers }, r => { r.resume(); res(r.statusCode); }).on('error', rej));
+    assert.equal(await get({ host: `192.168.1.50:${lanUi.port}` }), 401);
+    assert.equal(await get({ host: `cagepi.local:${lanUi.port}`, authorization: `Bearer ${token}` }), 200);
+    assert.equal(await get({ host: `evil.com:${lanUi.port}`, authorization: `Bearer ${token}` }), 403);
+    assert.equal(await get({ host: `0.0.0.0:${lanUi.port}`, authorization: `Bearer ${token}` }), 403);
+    assert.match(lanUi.lanUrls[0], /^http:\/\/cagepi\.local:\d+\/\?token=/);
+  } finally { await lanUi.stop(); }
+  // default (non-lan) instance rejects the LAN name
+  const r = await req('GET', '/api/state', { headers: { authorization: `Bearer ${token}`, host: `192.168.1.50:${ui.port}` } });
+  assert.equal(r.status, 403);
+});
+
+test('add and remove MCP servers via API', async () => {
+  const H = { authorization: `Bearer ${token}` };
+  let r = await req('POST', '/api/mcp/servers', { headers: H, body: { op: 'add', name: 'demo', command: 'node', args: ['x.js'] } });
+  assert.equal(r.status, 200);
+  assert.deepEqual(store.get().mcp.servers.demo, { enabled: false, tools: {}, command: 'node', args: ['x.js'] });
+  assert.equal((await req('POST', '/api/mcp/servers', { headers: H, body: { op: 'add', name: 'demo', command: 'x' } })).status, 409);
+  assert.equal((await req('POST', '/api/mcp/servers', { headers: H, body: { op: 'add', name: 'a__b', command: 'x' } })).status, 400);
+  assert.equal((await req('POST', '/api/mcp/servers', { headers: H, body: { op: 'add', name: 'u', url: 'file:///x' } })).status, 400);
+  r = await req('POST', '/api/mcp/servers', { headers: H, body: { op: 'remove', name: 'demo' } });
+  assert.equal(r.status, 200);
+  assert.equal(store.get().mcp.servers.demo, undefined);
 });

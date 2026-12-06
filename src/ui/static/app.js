@@ -52,13 +52,14 @@ function render() {
 
   const servers = Object.entries(p.mcp.servers || {});
   $('#mcp').replaceChildren(...(servers.length ? servers.flatMap(([name, s]) => {
-    const live = S.tools?.[name] || S.tools?.servers?.[name];
-    const names = new Set([...Object.keys(s.tools || {}), ...(Array.isArray(live) ? live.map(t => t.name || t) : [])]);
+    // S.tools is the gateway's flat list: [{ server, tool, description, enabled, connected, ... }].
+    const live = (Array.isArray(S.tools) ? S.tools : []).filter(t => t.server === name);
+    const names = new Set([...Object.keys(s.tools || {}), ...live.map(t => t.tool)]);
     return [
       el('li', {}, el('b', { class: 'grow', textContent: name }),
         el('input', { type: 'checkbox', class: 'sw', checked: !!s.enabled, onchange: e => api('/api/mcp', { server: name, enabled: e.target.checked }) })),
       ...[...names].map(tool => el('li', { style: 'padding-left:16px' }, el('span', { class: 'grow mut', textContent: tool }),
-        el('input', { type: 'checkbox', class: 'sw', checked: s.tools?.[tool] !== false, disabled: !s.enabled,
+        el('input', { type: 'checkbox', class: 'sw', checked: s.tools?.[tool] === true, disabled: !s.enabled,
           onchange: e => api('/api/mcp', { server: name, tool, enabled: e.target.checked }) }))),
     ];
   }) : [el('li', { class: 'mut', textContent: 'No MCP servers configured' })]));

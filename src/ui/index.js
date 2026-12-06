@@ -22,11 +22,14 @@ function validHost(h) {
   return h;
 }
 
-export function create({ store, paths, proxy, extras = {}, port, host = '127.0.0.1' } = {}) {
+// lan: bind 0.0.0.0 and also accept allowHosts (the Pi's hostname/IPs) as Host/Origin.
+export function create({ store, paths, proxy, extras = {}, port, host, lan = false, allowHosts = [] } = {}) {
+  host = host || (lan ? '0.0.0.0' : '127.0.0.1');
   paths = paths || store.paths;
   port = port ?? (process.env.PI_CAGE_UI_PORT !== undefined ? Number(process.env.PI_CAGE_UI_PORT) : 7070);
   const token = store.token();
-  const okHosts = new Set(['127.0.0.1', 'localhost', '[::1]', host]);
+  const okHosts = new Set(['127.0.0.1', 'localhost', '[::1]', host, ...allowHosts.map(h => String(h).toLowerCase())]);
+  okHosts.delete('0.0.0.0');
   const clients = new Set();
   let server = null;
 
@@ -118,6 +121,26 @@ export function create({ store, paths, proxy, extras = {}, port, host = '127.0.0
         else s.enabled = enabled;
       });
     },
+    // Add or remove an upstream MCP server. New servers start disabled; their tools start off.
+    'POST /api/mcp/servers': async (req, body) => {
+      const name = String(body.name || '');
+      if (!NAME_RE.test(name) || name.includes('__')) throw httpErr(400, 'bad name');
+      if (body.op === 'remove') {
+        if (!store.get().mcp.servers[name]) throw httpErr(404, 'no such server');
+        store.update(p => { delete p.mcp.servers[name]; });
+        return;
+      }
+      if (body.op !== 'add') throw httpErr(400, 'bad op');
+      if (store.get().mcp.servers[name]) throw httpErr(409, 'server exists');
+      const s = { enabled: false, tools: {} };
+      if (typeof body.command === 'string' && body.command) {
+        if (body.args !== undefined && !(Array.isArray(body.args) && body.args.every(a => typeof a === 'string'))) throw httpErr(400, 'bad args');
+        Object.assign(s, { command: body.command, args: body.args || [] });
+        if (typeof body.cwd === 'string') s.cwd = body.cwd;
+      } else if (typeof body.url === 'string' && /^https?:\/\//.test(body.url)) s.url = body.url;
+      else throw httpErr(400, 'command or url required');
+      store.update(p => { p.mcp.servers[name] = s; });
+    },
     'POST /api/mounts': async (req, body) => {
       const { op } = body;
       if (op === 'add') {
@@ -200,7 +223,8 @@ export function create({ store, paths, proxy, extras = {}, port, host = '127.0.0
 
   return {
     get port() { return server?.address()?.port ?? port; },
-    get url() { return `http://${host}:${this.port}/?token=${token}`; },
+    get url() { return `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${this.port}/?token=${token}`; },
+    get lanUrls() { return lan ? allowHosts.filter(h => h !== 'localhost').map(h => `http://${h}:${this.port}/?token=${token}`) : []; },
     async start() {
       server = http.createServer((req, res) => handle(req, res).catch(() => { if (!res.headersSent) send(res, 500, 'error'); }));
       await new Promise((res, rej) => { server.once('error', rej); server.listen(port, host, res); });
