@@ -18,7 +18,13 @@ export function cagePaths(home = process.env.PI_CAGE_HOME || path.join(os.homedi
     log: path.join(home, 'log.jsonl'),
     token: path.join(home, 'ui-token'),
     run: path.join(home, 'run'),
-    proxySock: path.join(home, 'run/proxy.sock'),
+    // The proxy socket lives alone in its own dir; the sandbox bind-mounts the dir (not the
+    // file) so a proxy restart's fresh socket is visible inside, and never the whole run/.
+    egress: path.join(home, 'run/egress'),
+    proxySock: path.join(home, 'run/egress/proxy.sock'),
+    pidfile: path.join(home, 'run/host.pid'),
+    hostLog: path.join(home, 'run/host.log'),
+    hostInfo: path.join(home, 'run/host.json'),
     mcpSock: path.join(home, 'run/mcp.sock'),
     modelSock: path.join(home, 'run/model.sock'),
     piAgent: path.join(home, 'pi-agent'),
@@ -27,7 +33,7 @@ export function cagePaths(home = process.env.PI_CAGE_HOME || path.join(os.homedi
 }
 
 export function createStore(paths = cagePaths()) {
-  for (const d of [paths.home, paths.run, paths.piAgent, paths.workspace]) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+  for (const d of [paths.home, paths.run, paths.egress, paths.piAgent, paths.workspace].filter(Boolean)) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
   const ev = new EventEmitter();
   let policy = load();
 

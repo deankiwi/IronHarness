@@ -1,9 +1,10 @@
-// Host-side egress proxy on run/proxy.sock: CONNECT + absolute-URI HTTP,
+// Host-side egress proxy on run/egress/proxy.sock: CONNECT + absolute-URI HTTP,
 // host-side DNS, policy decisions, pending approvals, internal routing.
 import { EventEmitter } from 'node:events';
 import http from 'node:http';
 import net from 'node:net';
 import fs from 'node:fs';
+import path from 'node:path';
 import dns from 'node:dns/promises';
 import crypto from 'node:crypto';
 
@@ -224,6 +225,7 @@ export function create({ store, paths, pendingTimeoutMs = PENDING_MS, lookup } =
     decide, listPending,
     tunnelCount: () => tunnels.size,
     async start() {
+      fs.mkdirSync(path.dirname(paths.proxySock), { recursive: true, mode: 0o700 });
       try { fs.unlinkSync(paths.proxySock); } catch (e) { if (e.code !== 'ENOENT') throw e; }
       server = http.createServer(onRequest);
       server.on('connect', onConnect);

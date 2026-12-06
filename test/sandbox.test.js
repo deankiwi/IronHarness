@@ -129,10 +129,11 @@ test('only the proxy socket is reachable; env, cwd and hidden home', { skip }, a
     assert.ok(seen.some(l => l.startsWith('CONNECT denied.test:443')), seen.join('|'));
     assert.deepEqual(out.env, { H: 'http://127.0.0.1:3128', S: 'http://127.0.0.1:3128', N: '', U: '1', P: '/cage/pi-agent', O: '1' });
     assert.equal(out.cwd, '/workspace');
-    assert.equal((await sb.sh('ls /run/cage')).out.split('\n').filter(Boolean).sort().join(','), 'proxy.sock,socat');
+    assert.equal((await sb.sh('ls /run/cage')).out.split('\n').filter(Boolean).sort().join(','), 'egress,socat');
+    assert.equal((await sb.sh('ls /run/cage/egress')).out.trim(), 'proxy.sock');
     // find's -type trusts d_type, which is wrong for bind-mounted sockets; test each path.
     const socks = await sb.sh('find / \\( -path /proc -o -path /usr -o -path /dev \\) -prune -o -print 2>/dev/null | while read -r f; do [ -S "$f" ] && echo "$f"; done; true');
-    assert.deepEqual([...new Set(socks.out.split('\n').filter(Boolean))], ['/run/cage/proxy.sock']);
+    assert.deepEqual([...new Set(socks.out.split('\n').filter(Boolean))], ['/run/cage/egress/proxy.sock']);
     assert.equal((await sb.sh(`test -e ${os.homedir()} && echo visible || echo hidden`)).out.trim(), 'hidden');
     assert.equal((await sb.sh('ls /home')).out.trim(), 'agent');
     assert.notEqual((await sb.sh(`test -e /proc/${process.pid}/root && echo y`)).out.trim(), 'y');
@@ -140,6 +141,33 @@ test('only the proxy socket is reachable; env, cwd and hidden home', { skip }, a
   } finally { await sb.stop(); mcp.close(); }
   assert.equal(mounts.list().length, 0);
   assert.deepEqual(fs.readdirSync(path.join(paths.run, 'sandboxes')), []);
+});
+
+test('proxy restart is picked up live; egress dir is read-only', { skip }, async () => {
+  const sb = await startAgent();
+  const get = () => sb.js(`fetch('http://allowed.test/x').then(r=>r.text(),e=>'ERR').then(t=>console.log(t))`);
+  try {
+    assert.equal((await get()).out.trim(), 'stub-proxy');
+    await new Promise(r => stub.close(r));
+    fs.rmSync(paths.proxySock, { force: true });
+    await startStub();
+    assert.equal((await get()).out.trim(), 'stub-proxy', 'new socket visible inside');
+    const w = await sb.sh('touch /run/cage/egress/planted; rm -f /run/cage/egress/proxy.sock');
+    assert.match(w.err, /Read-only/);
+    assert.deepEqual(fs.readdirSync(paths.egress), ['proxy.sock']);
+  } finally { await sb.stop(); }
+});
+
+test('TIOCSTI is blocked inside the sandbox', { skip }, async () => {
+  const sb = await startAgent();
+  try {
+    const r = await sb.sh(`python3 -c "
+import fcntl, errno, os
+try:
+    fcntl.ioctl(0, 0x5412, b'x'); print('ALLOWED')
+except OSError as e: print(errno.errorcode[e.errno])"`);
+    assert.equal(r.out.trim(), 'EPERM', r.err);
+  } finally { await sb.stop(); }
 });
 
 test('live add, ro->rw, rw->ro and remove take effect in a running sandbox', { skip }, async () => {

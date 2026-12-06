@@ -1,8 +1,9 @@
 // Sandbox launcher: runs pi (or any cmd) inside bwrap with loopback-only network.
-// The only way out is run/proxy.sock, bridged to 127.0.0.1:3128 by socat inside.
+// The only way out is run/egress/proxy.sock, bridged to 127.0.0.1:3128 by socat inside.
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findBin, hasBin } from './bins.js';
@@ -13,7 +14,8 @@ export const SANDBOX = {
   workspace: '/workspace',
   piAgent: '/cage/pi-agent',
   piRoot: '/opt/pi',
-  proxySock: '/run/cage/proxy.sock',
+  egress: '/run/cage/egress',
+  proxySock: '/run/cage/egress/proxy.sock',
   socat: '/run/cage/socat',
   home: '/home/agent',
   proxyUrl: 'http://127.0.0.1:3128',
@@ -21,7 +23,7 @@ export const SANDBOX = {
 
 // Inner wrapper: start the socat bridge, wait until it listens, wait for the
 // launcher's go-ahead on fd 4 (sent after the initial mounts are in), then exec.
-const INNER = `exec 3>&-
+const INNER = `exec 3>&- 5<&-
 ${SANDBOX.socat} TCP-LISTEN:3128,bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:${SANDBOX.proxySock} 2>/dev/null &
 i=0
 while ! grep -q ':0C38 00000000:0000 0A' /proc/net/tcp; do
@@ -31,6 +33,38 @@ done
 read -r go <&4 && [ "$go" = go ] || exit 125
 exec 4<&-
 exec "$@"`;
+
+// ---- Terminal safety ----
+// bwrap --new-session calls setsid() so the sandbox has no controlling terminal. That stops
+// the classic TIOCSTI escape (pushing keystrokes into the host shell's input queue) but also
+// breaks interactive TUIs like pi's: no SIGWINCH on resize, no job control, no /dev/tty.
+// We therefore install a tiny seccomp filter that makes ioctl(TIOCSTI) and ioctl(TIOCLINUX)
+// fail with EPERM (and kills non-native-ABI syscalls so the filter can't be sidestepped via
+// 32-bit/x32 entry points). With that filter, or with the kernel's legacy_tiocsti=0, it is
+// safe to keep the controlling terminal for interactive runs (newSession:false).
+const ARCH = { arm64: [0xC00000B7, 29], x64: [0xC000003E, 16] }; // AUDIT_ARCH_*, __NR_ioctl
+export function ttyFilter(arch = process.arch) {
+  const a = ARCH[arch];
+  if (!a || os.endianness() !== 'LE') return null;
+  const LD = 0x20, JEQ = 0x15, JGE = 0x35, RET = 0x06;
+  const ALLOW = 0x7fff0000, EPERM = 0x00050001, KILL = 0x80000000;
+  const prog = [
+    [LD, 0, 0, 4], [JEQ, 1, 0, a[0]], [RET, 0, 0, KILL],         // native arch only
+    [LD, 0, 0, 0], [JGE, 0, 1, 0x40000000], [RET, 0, 0, KILL],    // no x32 syscalls
+    [JEQ, 0, 4, a[1]],                                            // ioctl?
+    [LD, 0, 0, 24], [JEQ, 1, 0, 0x5412], [JEQ, 0, 1, 0x541C],     // args[1] == TIOCSTI|TIOCLINUX
+    [RET, 0, 0, EPERM], [RET, 0, 0, ALLOW],
+  ];
+  const buf = Buffer.alloc(prog.length * 8);
+  prog.forEach(([code, jt, jf, k], i) => { buf.writeUInt16LE(code, i * 8); buf[i * 8 + 2] = jt; buf[i * 8 + 3] = jf; buf.writeUInt32LE(k >>> 0, i * 8 + 4); });
+  return buf;
+}
+
+/** True if a sandboxed process cannot use TIOCSTI, so keeping the controlling tty is safe. */
+export function tiocstiBlocked() {
+  try { if (fs.readFileSync('/proc/sys/dev/tty/legacy_tiocsti', 'utf8').trim() === '0') return true; } catch {}
+  return ttyFilter() !== null;
+}
 
 /**
  * launch({ store, paths, piArgs, cmd, env, stdio, pi, limits, newSession })
@@ -56,7 +90,11 @@ export function launch({ store, paths = store.paths, piArgs = [], cmd, env = {},
   const files = {
     json: path.join(reg, `${id}.json`), lock: path.join(reg, `${id}.lock`),
     state: path.join(reg, `${id}.mounts.json`), passwd: path.join(reg, `${id}.passwd`),
+    seccomp: path.join(reg, `${id}.bpf`),
   };
+  const filter = ttyFilter();
+  let seccompFd = null;
+  if (filter) { fs.writeFileSync(files.seccomp, filter, { mode: 0o600 }); seccompFd = fs.openSync(files.seccomp, 'r'); }
   const uid = process.getuid(), gid = process.getgid();
   fs.writeFileSync(files.passwd, `agent:x:${uid}:${gid}:agent:${SANDBOX.home}:/bin/sh\n`, { mode: 0o644 });
 
@@ -90,15 +128,19 @@ export function launch({ store, paths = store.paths, piArgs = [], cmd, env = {},
     '--tmpfs', '/home', '--dir', SANDBOX.home,
     // Live mounts land here. Read-only so the agent cannot plant symlinks/dirs.
     '--perms', '0755', '--tmpfs', '/mnt', '--remount-ro', '/mnt',
-    // Proxy bridge: the socket file only (not run/, which also holds mcp/model sockets).
+    // Proxy bridge: bind the egress dir, which holds only proxy.sock. Binding the dir (not the
+    // socket file) means a restarted proxy's new socket shows up inside; run/ itself also holds
+    // mcp/model sockets and the sandbox registry, so it is never mounted.
     '--tmpfs', '/run', '--dir', '/run/cage', ...ro(socat, SANDBOX.socat),
-    '--bind', paths.proxySock, SANDBOX.proxySock,
+    // Read-only: connect() to a socket still works on a ro mount, but the agent cannot plant files.
+    ...ro(path.dirname(paths.proxySock), SANDBOX.egress),
     ...ro(piRoot, SANDBOX.piRoot),
     '--bind', paths.piAgent, SANDBOX.piAgent,
     '--bind', paths.workspace, SANDBOX.workspace,
     '--chdir', SANDBOX.workspace,
     '--clearenv', ...Object.entries(sandboxEnv).flatMap(([k, v]) => ['--setenv', k, String(v)]),
     '--info-fd', '3',
+    ...(seccompFd !== null ? ['--seccomp', '5'] : []),
     '--', '/bin/sh', '-c', INNER, 'cage-init', ...argv,
   ];
 
@@ -113,7 +155,9 @@ export function launch({ store, paths = store.paths, piArgs = [], cmd, env = {},
   }
 
   const std = Array.isArray(stdio) ? stdio.slice(0, 3) : [stdio, stdio, stdio];
-  const child = spawn(file, fullArgs, { stdio: [...std, 'pipe', 'pipe'] });
+  let child;
+  try { child = spawn(file, fullArgs, { stdio: [...std, 'pipe', 'pipe', ...(seccompFd !== null ? [seccompFd] : [])] }); }
+  finally { if (seccompFd !== null) fs.closeSync(seccompFd); }
   const info = child.stdio[3], gate = child.stdio[4];
   gate.on('error', () => {});
 
