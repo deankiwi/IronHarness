@@ -224,7 +224,7 @@ export function create({ store, paths, proxy, extras = {}, port, host, lan = fal
   return {
     get port() { return server?.address()?.port ?? port; },
     get url() { return `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${this.port}/?token=${token}`; },
-    get lanUrls() { return lan ? allowHosts.filter(h => h !== 'localhost').map(h => `http://${h}:${this.port}/?token=${token}`) : []; },
+    get lanUrls() { return lan ? allowHosts.filter(h => h.includes('.')).map(h => `http://${h}:${this.port}/?token=${token}`) : []; },
     async start() {
       server = http.createServer((req, res) => handle(req, res).catch(() => { if (!res.headersSent) send(res, 500, 'error'); }));
       await new Promise((res, rej) => { server.once('error', rej); server.listen(port, host, res); });

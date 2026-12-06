@@ -26,8 +26,10 @@ export function readInfo(paths) {
 /** Names the phone can reach the Pi by: hostname, hostname.local and non-internal IPs. */
 export function lanHosts() {
   const name = os.hostname().toLowerCase();
-  const ips = Object.values(os.networkInterfaces()).flat()
-    .filter(a => a && !a.internal && (a.family === 'IPv4' || a.family === 4)).map(a => a.address);
+  // Skip container/k8s bridges; keep wifi, ethernet and VPNs such as tailscale.
+  const ips = Object.entries(os.networkInterfaces())
+    .filter(([ifc]) => !/^(cni|flannel|docker|veth|br-|virbr|kube|cali|lxc)/.test(ifc))
+    .flatMap(([, as]) => as).filter(a => a && !a.internal && (a.family === 'IPv4' || a.family === 4)).map(a => a.address);
   return [...new Set([...ips, name, `${name}.local`])];
 }
 
