@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pi-cage</title>
+<style>
+  :root { --bg:#111; --card:#1c1c1e; --fg:#eee; --mut:#999; --ok:#2e7d32; --bad:#c62828; --warn:#f9a825; --acc:#1e88e5; }
+  @media (prefers-color-scheme: light) { :root { --bg:#f2f2f7; --card:#fff; --fg:#111; --mut:#666; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px/1.4 system-ui, sans-serif; background:var(--bg); color:var(--fg); padding:12px; max-width:640px; margin-inline:auto; }
+  h1 { font-size:20px; margin:4px 0 12px; } h2 { font-size:15px; text-transform:uppercase; color:var(--mut); margin:0 0 8px; letter-spacing:.04em; }
+  section { background:var(--card); border-radius:14px; padding:14px; margin-bottom:12px; }
+  button { font:inherit; border:0; border-radius:10px; padding:10px 14px; background:var(--acc); color:#fff; min-height:44px; }
+  button.ok { background:var(--ok); } button.bad { background:var(--bad); } button.ghost { background:transparent; color:var(--mut); padding:6px 10px; min-height:0; }
+  input, select { font:inherit; padding:10px; border-radius:10px; border:1px solid #555; background:transparent; color:inherit; min-height:44px; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; } .grow { flex:1; min-width:0; }
+  ul { list-style:none; margin:0; padding:0; } li { display:flex; align-items:center; gap:8px; padding:6px 0; border-bottom:1px solid #8883; word-break:break-all; }
+  li:last-child { border-bottom:0; } .mut { color:var(--mut); font-size:13px; }
+  #net { width:100%; font-size:22px; padding:18px; border-radius:16px; }
+  #net.on { background:var(--ok); } #net.off { background:var(--bad); }
+  .pending { border:2px solid var(--warn); } .pending b { font-size:18px; }
+  .sw { appearance:none; width:46px; height:28px; min-height:0; padding:0; border-radius:14px; background:#666; position:relative; border:0; flex:none; }
+  .sw:checked { background:var(--ok); } .sw::after { content:""; position:absolute; top:3px; left:3px; width:22px; height:22px; border-radius:50%; background:#fff; transition:left .15s; }
+  .sw:checked::after { left:21px; }
+  #log { font:12px/1.35 ui-monospace, monospace; max-height:40vh; overflow:auto; }
+  #log div { padding:2px 0; border-bottom:1px solid #8882; }
+  .allow { color:#66bb6a; } .deny { color:#ef5350; } .pend { color:var(--warn); }
+  #err { position:fixed; bottom:12px; left:12px; right:12px; background:var(--bad); color:#fff; padding:10px; border-radius:10px; display:none; }
+</style>
+</head>
+<body>
+<h1>pi-cage</h1>
+<section><button id="net">Network …</button>
+  <label class="row" style="margin-top:10px"><input type="checkbox" class="sw" id="lan"> <span>Allow LAN / localhost by default</span></label>
+</section>
+<div id="pending"></div>
+<section><h2>Allowed</h2><ul id="allow"></ul>
+  <form class="row" data-list="allow"><input class="grow" name="host" placeholder="host or *.example.com" autocapitalize="off"><button>Add</button></form></section>
+<section><h2>Temporary</h2><ul id="temp"></ul>
+  <form class="row" data-list="temp"><input class="grow" name="host" placeholder="host" autocapitalize="off">
+  <select name="minutes"><option value="15">15m</option><option value="60" selected>1h</option><option value="480">8h</option></select><button>Add</button></form></section>
+<section><h2>Denied</h2><ul id="deny"></ul>
+  <form class="row" data-list="deny"><input class="grow" name="host" placeholder="host" autocapitalize="off"><button class="bad">Add</button></form></section>
+<section><h2>MCP servers</h2><ul id="mcp"></ul></section>
+<section><h2>Folders</h2><ul id="mounts"></ul>
+  <form class="row" id="addmount"><input class="grow" name="host_path" placeholder="/home/dean/notes" autocapitalize="off">
+  <select name="mode"><option>ro</option><option>rw</option></select><button>Add</button></form></section>
+<section><h2>Log</h2><div id="log"></div></section>
+<div id="err"></div>
+<script src="/app.js"></script>
+</body>
+</html>
