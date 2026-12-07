@@ -36,7 +36,7 @@ test('ih end to end', { skip, timeout: 600_000 }, async t => {
   const bash = command => ih(tool('bash', { command }));
 
   await t.test('only the sandboxed tools exist', async () => {
-    assert.match(await ih('/tools'), /TOOLS read,write,edit,bash,request_access\s*$/);
+    assert.match(await ih('/tools'), /TOOLS read,write,edit,bash,request_access,history\s*$/);
   });
   await t.test('pi flags that would reach your Mac are refused', async () => {
     for (const flags of [['--tools', 'read,grep'], ['--approve'], ['-e', 'x.ts']]) await assert.rejects(ihWith(flags, 'hello'), /ih: /);
@@ -123,6 +123,11 @@ test('ih end to end', { skip, timeout: 600_000 }, async t => {
     const saved = /(\/[^\]\s]*pi-bash-[0-9a-f]+\.log)/.exec(await bash('seq 1 100000'))?.[1];
     assert.ok(saved, 'pi reports where it saved the full output');
     assert.match(await ih(tool('read', { path: saved, limit: 3 })), /1\n2\n3/);
+  });
+  await t.test('earlier conversations can be searched', async () => {
+    await ih('remember that the staging server is called walrus');
+    const out = await ih(tool('history', { query: 'staging walrus' }));
+    assert.match(out, /\[session \w+ from \d+\].*walrus/);
   });
   await t.test('nothing is left running', async () => {
     await new Promise(r => setTimeout(r, 1000));

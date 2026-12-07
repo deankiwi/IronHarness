@@ -10,6 +10,7 @@ import { toolsFor } from './home.js';
 import { SANDBOXED_TOOLS, piDir, switchedOff, modelSwapped } from './pi.js';
 import { create as createProxy, NET_MODES, MAC_MODES } from './proxy.js';
 import { createSandbox, imageCreated } from './sandbox.js';
+import { conversations, lookUp } from './history.js';
 import { createLatest, findUpdates, summary } from './updates.js';
 import { createVoice } from './voice.js';
 import { createDictation, replaceBefore } from './dictation.js';
@@ -472,6 +473,21 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       },
     });
 
+    if (policy.get().history) pi.registerTool({
+      name: 'history',
+      label: 'Past conversations',
+      description: 'Look up what was said in earlier conversations about this project. Search with a few words in "query", then open a match with "session" and "from". No arguments lists recent conversations. Answers are short.',
+      parameters: { type: 'object', properties: {
+        query: { type: 'string', description: 'A few words to search for' },
+        session: { type: 'string', description: 'Conversation id from an earlier answer' },
+        from: { type: 'number', description: 'Message number to start at, with session' },
+      } },
+      async execute(_id, params, _signal, _onUpdate, ctx) {
+        const all = conversations(ctx.sessionManager.getSessionDir(), { project: ctx.cwd, current: ctx.sessionManager.getSessionId() });
+        return { content: [{ type: 'text', text: lookUp(all, params) }], details: {} };
+      },
+    });
+
     // What was run and touched, even in sessions pi doesn't save. File contents are left out.
     pi.on('tool_call', event => {
       const { command, path: file } = event.input || {};
@@ -485,9 +501,11 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
 
     pi.on('before_agent_start', async event => {
       const ports = proxy.openPorts();
+      // Earlier conversations are never loaded in advance, only looked up.
+      const past = policy.get().history ? '- Earlier conversations are not loaded. Only when the user refers to one, look it up with the history tool.\n' : '';
       const opened = ports.length ? `\nOn the user's computer, reachable right now: ${ports.map(p => `localhost:${p}`).join(', ')}\n` : '';
       const { mode, mac } = proxy.state();
-      return { systemPrompt: `${event.systemPrompt}\n${SANDBOX_NOTES}\nRight now:\n- ${NET_NOTE[mode]}\n- ${MAC_NOTE[mac]}\n${opened}` };
+      return { systemPrompt: `${event.systemPrompt}\n${SANDBOX_NOTES}${past}\nRight now:\n- ${NET_NOTE[mode]}\n- ${MAC_NOTE[mac]}\n${opened}` };
     });
 
     pi.on('session_start', async (_event, ctx) => {

@@ -23,6 +23,8 @@ export const DEFAULTS = {
   extensions: [],
   // Say at startup when pi, the sandbox image or installed tools have newer versions.
   updates: true,
+  // Let the agent search earlier conversations about the same project.
+  history: true,
 };
 
 function merge(base, over) {

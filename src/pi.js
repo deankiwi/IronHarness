@@ -7,7 +7,9 @@ import { cleanPath, realPath, within } from './paths.js';
 
 const NAME = '@earendil-works/pi-coding-agent';
 const OLDEST = [1, 0], NEWEST_TESTED = [1, 8];
-export const SANDBOXED_TOOLS = ['read', 'write', 'edit', 'bash', 'request_access'];
+// IronHarness's own tools: the first four act in the sandbox, the last two only ever ask you or read
+// this project's past conversations.
+export const SANDBOXED_TOOLS = ['read', 'write', 'edit', 'bash', 'request_access', 'history'];
 
 const isPi = dir => { try { return JSON.parse(fs.readFileSync(path.join(dir, 'package.json'))).name === NAME; } catch { return false; } };
 

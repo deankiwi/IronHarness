@@ -221,7 +221,10 @@ Docker:    sandbox ── internal network ── gate
   running are undone too (make them after quitting).
 - Tools it installs (`npm -g`, `pip --user`, `uv tool`, `go`/`cargo install`) persist per project in
   `~/.ironharness/tools/projects/`.
-- The only tools are `read`, `write`, `edit`, `bash` and `request_access`. Anything else is refused.
+- The only tools are `read`, `write`, `edit`, `bash`, `request_access` and `history`. Anything else is refused.
+- `history` lets the agent look up earlier conversations about the same project: it searches, gets a few short lines
+  back, and opens only the part it needs, so a small model isn't swamped. It returns what you and the agent said,
+  not tool output, including from plain `pi` sessions in that folder. `"history": false` in `policy.json` turns it off.
 - Settings: `~/.ironharness/policy.json` (allowed and blocked sites, shares, upload limit, dictation, limits).
 - Log: `~/.ironharness/log.jsonl`. One line per event, tagged with the agent and project: what each session started
   with, every command and file the agent used (not file contents), connections and your answers, shares, refusals
