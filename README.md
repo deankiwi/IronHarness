@@ -1,72 +1,65 @@
 # IronHarness
 
-Run an AI coding agent ([pi](https://github.com/earendil-works/pi)) in a Docker box where **you** decide what it can see,
-who it can talk to, and what can leave. Built for the case where the agent isn't malicious, just
-eager: it shouldn't leak your data by accident or route around a block when it's stuck.
+[pi](https://github.com/earendil-works/pi), with its tools in a Docker sandbox you control. It looks and works
+like plain `pi` (your login, models, sessions and keybindings), but the model's commands and file access run in a
+locked-down container, and anything beyond your project folder is asked for right in the terminal.
 
-## Try it (macOS, needs Docker or OrbStack)
+## Use it
+
+Needs Docker (or OrbStack) and `pi` (`npm install -g @earendil-works/pi-coding-agent`).
 
 ```sh
-npm link                    # optional: puts `ironharness` and `ih` on your PATH (or use node bin/ironharness.js)
-ih start                    # background service + opens the control panel
-ih run                      # the agent, in the box (first run builds the image)
-ih run ~/projects/foo       # same, with that folder as its workspace (default: the current folder)
+npm link           # once: puts `ih` on your PATH
+cd ~/projects/foo
+ih                 # that's it (first run builds the sandbox image)
 ```
 
-The model is a **fake** until you connect one: `ih model use anthropic claude-sonnet-5-5 && ih model key anthropic`
-(also `openai`, `openrouter`, `ollama`, `custom`). Keys go in the macOS Keychain; the agent never sees them.
+`ih -c` continues the last session, `ih -r` picks one, `ih -p "…"` is a one-off. Any pi flag works.
 
-**Same folder, same paths.** Your project appears in the box at its real path (`/Users/you/proj`), so a path you
-paste or drag into the prompt means the same file to you and the agent. Pi's sessions are filed by that path
-under `~/.ironharness/pi-agent`. `ih run` starts a new session; type `/resume` in pi (or `ih run -- --resume`) to go back to an earlier one, `ih run -- -c` for the last.
+## What happens when it wants more
 
-**Tools stay installed.** The image ships git, rg, fd, python3/pip/uv, node/pnpm/tsc, gcc/make/cmake, sqlite3, jq and more.
-Anything else the agent installs for itself (`npm -g`, `pip --user`, `uv tool`, `go/cargo install`) goes to
-`~/.ironharness/tools` and is kept for next time. Downloads still go through the proxy, so you approve the registry once.
-
-**Voice, inside pi.** `ih voice on`, then in pi press `ctrl+n` to start dictating and again to stop (or type `/voice`).
-Words appear in the status bar as you speak; the final transcript is pasted into the prompt for you to check and send.
-The mic is recorded on your Mac (needs `ffmpeg`: `brew install ffmpeg`), never in the box; the agent only gets the text you send.
-Transcription is OpenRouter whisper by default (`ih model key openrouter`), or OpenAI / any OpenAI-compatible server, or a
-**local command** (e.g. `whisper-cli -m model.bin -nt -f {wav}`) so audio never leaves the Mac. Set it in the control panel's Voice tab.
-It is off until you turn it on; recordings stop after 3 minutes and are logged under Activity.
-
-## What you control
-
-| | |
+| The agent… | You see |
 |---|---|
-| **Files** | The agent sees `/workspace` only. Share more with `ih share <path> [--rw]`, by dropping a path in the control panel, or by telling the agent about a file: it asks, you click Allow. Switch a share Off/Read/Read+Write live. |
-| **Network** | No network in the container. Everything goes through a proxy on your Mac: unknown hosts wait for your click. Paste/file-drop sites are blocked by default. |
-| **Data out** | Per-host upload limit (default 512 KB / 10 min). Passing it cuts the connection and raises an alert. |
-| **Tools (MCP)** | Servers and individual tools are off until you switch them on. |
-| **Model** | Pinned to the one you chose; key stays on the host. |
-| **Panic** | `ih panic` or the red button: network off, all shares off, agent stopped. |
+| reads or changes the project folder | nothing, it just works |
+| reads a file you dragged in from elsewhere | *Let the agent read ~/Downloads/x.pdf?* Yes / always for this project / let it change it / No |
+| connects to a new site | *Let the agent connect to registry.npmjs.org?* Yes / don't ask again / No |
+| sends a lot of data to a site (512 KB per 10 min) | the connection is cut and you're asked whether to allow more |
+| goes for `~/.ssh`, Keychains, browser profiles, `~/.pi`… | refused, no question |
 
-## Guardrails against accidents
+Refusals tell the agent the block is deliberate and not to work around it.
 
-- Every refusal the agent sees says the block is deliberate, to stop, and to ask you. It gets firmer after repeated blocks,
-  and repeated blocks raise an alert in the panel.
-- The agent's system notes tell it not to look for side doors, not to upload your files, and to avoid destructive commands.
-- Shares are **copies**. Read-only copies are re-copied from your file if the agent touches them. Read-write shares sync both ways;
-  before the agent overwrites one of your files the old version is saved (`~/.ironharness/backups`), deletions go to
-  `~/.ironharness/trash`, and edit conflicts keep your version (`conflicts/`).
-- Secrets (`.env`, `*.pem`, `id_rsa`, …), `node_modules` and symlinks are never copied from shared folders; `~/.ssh`, Keychains, browser profiles etc. can't be shared at all.
+In the session:
+
+- `/sandbox`: menu for the network switch, allowed sites and shared folders. Shortcuts: `/sandbox net off`, `/sandbox allow github.com`, `/sandbox block x.com`.
+- `/add-dir <path> [rw]`: share something before it asks.
+- `!command` runs in the sandbox too.
+- **ctrl+n** dictates: words appear as you speak, ctrl+n again puts the text in your prompt, esc discards. Local
+  whisper.cpp, nothing leaves the Mac. Needs `brew install ffmpeg whisper-cpp` and `ih voice-setup`.
+
+Run `ih` in as many terminals as you like; each has its own sandbox. `ih doctor` checks the setup.
 
 ## How it works
 
 ```
-agent container ──(ih-net: no route out)──> gate container ──> host proxy ──> internet (if you allow)
-      │                                                          ├── MCP gateway (tools, request_access)
-      └── /workspace, /mnt (copies of shares)                    ├── model gateway (adds API key)
-                                                                  └── control panel + audit log
+your Mac:  pi (login, model, sessions) ── proxy (asks you) ── internet
+                 │ tools                    ▲
+Docker:    sandbox ── internal network ── gate
 ```
 
-Container: non-root, all capabilities dropped, read-only root, no-new-privileges, memory/CPU/pid limits.
-Data lives in `~/.ironharness` (`IRONHARNESS_HOME` to change). `ih doctor` checks the setup, `ih logs -f` tails the audit log.
+- The sandbox is non-root, all capabilities dropped, read-only root, no network of its own, memory/CPU/pid limits.
+- Your project is bind-mounted at its real path, so pasted paths work. `.git/hooks` and `.git/config` are read-only.
+- Tools it installs (`npm -g`, `pip --user`, `uv tool`, `go`/`cargo install`) persist in `~/.ironharness/tools`.
+- Only `read`, `write`, `edit`, `bash` and `request_access` exist. Other pi extensions, MCP, skills and project `.pi` config are off.
+- Settings: `~/.ironharness/policy.json` (allowed and blocked sites, shares, upload limit, voice key, limits). Log: `~/.ironharness/log.jsonl`.
 
 ## Limits (honest)
 
-- Filtering is by host name; TLS isn't inspected, so once a host is allowed the agent can send it anything up to the upload limit.
-- The upload limit is a tripwire, not a guarantee. Allow broad hosts sparingly.
-- Model traffic goes through the model gateway, not the network policy, so your prompts and shared file contents go to the provider you chose.
-- This is experimental. The old test suite (`tests-old/`) targeted the previous bubblewrap version and hasn't been ported yet.
+- This guards against an eager agent making mistakes, not a determined attacker.
+- pi itself runs on your Mac. The model can only act through the sandboxed tools, but that rests on pi behaving.
+- The agent can change anything in the project, including scripts you might later run on your Mac. Review before running.
+- Sites are filtered by host name; TLS isn't inspected. The upload limit is a tripwire, not a guarantee.
+- What the model reads goes to your model provider.
+- Sharing something new restarts the sandbox: background processes stop and `/tmp` is emptied.
+- `.env` files inside the project are visible to the agent, as with any coding agent.
+
+`npm test` runs unit tests and an end-to-end test (real pi and Docker, scripted model).

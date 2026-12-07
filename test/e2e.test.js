@@ -1,0 +1,78 @@
+// The real thing: `ih` with real pi and real Docker, driven by a scripted model, no terminal
+// (so everything that would need asking must be refused). Skips if Docker or pi is missing.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFile, execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { startMockModel, mockPiDir } from './helpers/mock-model.js';
+
+const IH = fileURLToPath(new URL('../bin/ironharness.js', import.meta.url));
+const have = (cmd, args) => { try { execFileSync(cmd, args, { stdio: 'ignore' }); return true; } catch { return false; } };
+const skip = !have('docker', ['info']) ? 'Docker is not running' : !have('pi', ['--version']) ? 'pi is not installed' : false;
+
+test('ih end to end', { skip, timeout: 600_000 }, async t => {
+  // Under the home folder: macOS temp folders live in places the sandbox won't mount.
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), '.ih-e2e-')));
+  const project = path.join(root, 'my project'), outside = path.join(root, 'outside.txt');
+  fs.mkdirSync(project);
+  fs.writeFileSync(path.join(project, 'a.txt'), 'inside-content\n');
+  fs.writeFileSync(outside, 'outside-content\n');
+  execFileSync('git', ['init', '-q', project]);
+  const model = await startMockModel();
+  const env = { ...process.env, IRONHARNESS_HOME: path.join(root, 'ih'), PI_CODING_AGENT_DIR: mockPiDir(model.address().port, fs.mkdtempSync(path.join(root, 'pi-'))), FAKE_API_KEY: 'sk-should-not-leak' };
+  t.after(() => { model.close(); fs.rmSync(root, { recursive: true, force: true }); });
+
+  const ih = (...prompt) => new Promise((resolve, reject) => {
+    const child = execFile(process.execPath, [IH, '-p', prompt.join('\n')], { cwd: project, env, timeout: 120_000 },
+      (err, stdout, stderr) => err ? reject(new Error(stderr || err.message)) : resolve(stdout));
+    child.stdin.end();
+  });
+  const tool = (name, args) => `/tool ${name} ${JSON.stringify(args)}`;
+  const bash = command => ih(tool('bash', { command }));
+
+  await t.test('only the sandboxed tools exist', async () => {
+    assert.match(await ih('/tools'), /TOOLS read,write,edit,bash,request_access\s*$/);
+  });
+  await t.test('commands run in the container, in the project, without your environment', async () => {
+    const out = await bash('hostname; uname -s; pwd; env');
+    assert.match(out, /ironharness\nLinux/);
+    assert.ok(out.includes(project));
+    assert.ok(!(await bash('env')).includes('sk-should-not-leak'));
+  });
+  await t.test('write, edit and read change the real project files', async () => {
+    await ih(tool('write', { path: 'sub dir/b.txt', content: 'one\n' }));
+    await ih(tool('edit', { path: 'sub dir/b.txt', edits: [{ oldText: 'one', newText: 'two' }] }));
+    assert.equal(fs.readFileSync(path.join(project, 'sub dir/b.txt'), 'utf8'), 'two\n');
+    assert.match(await ih(tool('read', { path: 'a.txt' })), /inside-content/);
+  });
+  await t.test('git works but its hooks are read-only', async () => {
+    assert.match(await bash('git status --short; echo x > .git/hooks/pre-commit'), /a\.txt[\s\S]*Read-only file system/);
+  });
+  await t.test('the rest of your Mac is refused, including through links', async () => {
+    for (const p of [outside, '~/.ssh/config']) {
+      const out = await ih(tool('read', { path: p }));
+      assert.match(out, /deliberate boundary/);
+      assert.ok(!out.includes('outside-content'));
+    }
+    fs.symlinkSync(outside, path.join(project, 'link'));
+    assert.match(await ih(tool('read', { path: 'link' })), /has not given read access/);
+    assert.match(await ih(tool('write', { path: outside, content: 'overwritten' })), /deliberate boundary/);
+    assert.equal(fs.readFileSync(outside, 'utf8'), 'outside-content\n');
+  });
+  await t.test('no network without your approval, directly or through the proxy', async () => {
+    assert.match(await bash('curl -sS https://example.com 2>&1; echo; curl -sS -m 5 --noproxy "*" https://1.1.1.1 2>&1'), /403[\s\S]*(Failed to connect|Couldn't connect|timed out)/);
+  });
+  await t.test('long output can be read back from the saved file', async () => {
+    const saved = /(\/[^\]\s]*pi-bash-[0-9a-f]+\.log)/.exec(await bash('seq 1 100000'))?.[1];
+    assert.ok(saved, 'pi reports where it saved the full output');
+    assert.match(await ih(tool('read', { path: saved, limit: 3 })), /1\n2\n3/);
+  });
+  await t.test('nothing is left running', async () => {
+    await new Promise(r => setTimeout(r, 1000));
+    const names = execFileSync('docker', ['ps', '-a', '--filter', 'label=ironharness=box', '--format', '{{.Names}}\t{{.Mounts}}', '--no-trunc']).toString();
+    assert.ok(!names.includes('.ih-e2e-'), names);
+  });
+});

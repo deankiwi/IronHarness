@@ -1,0 +1,61 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { homePaths } from '../src/home.js';
+import { createPolicy } from '../src/policy.js';
+import { checkShare, cleanPath } from '../src/paths.js';
+import { unsafeProjectFiles } from '../src/guard.js';
+import { cleanTranscript } from '../src/voice.js';
+
+const tmp = () => fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), '.ih-test-')));
+
+test('two sessions updating the policy do not overwrite each other', t => {
+  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const paths = homePaths(dir);
+  const a = createPolicy(paths), b = createPolicy(paths);
+  a.update(p => p.network.allow.push('a.example'));
+  b.update(p => p.network.allow.push('b.example'));
+  assert.deepEqual(a.get().network.allow, ['a.example', 'b.example']);
+  fs.writeFileSync(paths.policy, '{ half');
+  assert.deepEqual(a.get().network.allow, ['a.example', 'b.example'], 'keeps the last good policy');
+});
+
+test('pasted paths are understood', () => {
+  const home = '/Users/someone';
+  assert.equal(cleanPath("'/a/b c'", { home }), '/a/b c');
+  assert.equal(cleanPath('/a/b\\ c', { home }), '/a/b c');
+  assert.equal(cleanPath('~/x', { home }), '/Users/someone/x');
+  assert.equal(cleanPath('file:///a/b%20c', { home }), '/a/b c');
+  assert.equal(cleanPath('x', { home, cwd: '/p' }), '/p/x');
+});
+
+test('secrets, the home folder and system folders can never be shared', t => {
+  const home = tmp(); t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  for (const d of ['.ssh', '.pi', 'proj']) fs.mkdirSync(path.join(home, d));
+  fs.writeFileSync(path.join(home, '.ssh/id_rsa'), 'k');
+  fs.symlinkSync(path.join(home, '.ssh'), path.join(home, 'proj/sneaky'));
+  assert.equal(checkShare(path.join(home, 'proj'), { home }).dir, true);
+  for (const bad of ['', '.ssh', '.ssh/id_rsa', '.pi', 'proj/sneaky']) assert.throws(() => checkShare(path.join(home, bad), { home }), undefined, bad);
+  for (const bad of ['/', '/etc', '/usr/bin', path.dirname(home)]) assert.throws(() => checkShare(bad, { home }), undefined, bad);
+});
+
+test('project files pi would follow out of the project are refused', t => {
+  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, 'AGENTS.md'), 'x');
+  fs.symlinkSync('AGENTS.md', path.join(dir, 'CLAUDE.md'));
+  assert.equal(unsafeProjectFiles(dir), null);
+  fs.rmSync(path.join(dir, 'CLAUDE.md'));
+  fs.symlinkSync('/etc/hosts', path.join(dir, 'CLAUDE.md'));
+  assert.match(unsafeProjectFiles(dir), /outside the project/);
+  fs.rmSync(path.join(dir, 'CLAUDE.md'));
+  fs.mkdirSync(path.join(dir, '.pi'));
+  fs.writeFileSync(path.join(dir, '.pi/settings.json'), '{"sessionDir":"/tmp/x"}');
+  assert.match(unsafeProjectFiles(dir), /sessions/);
+});
+
+test('whisper noise markers are removed', () => {
+  assert.equal(cleanTranscript(' [BLANK_AUDIO] '), '');
+  assert.equal(cleanTranscript('Hello there.\n (silence)'), 'Hello there.');
+});

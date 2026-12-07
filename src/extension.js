@@ -359,7 +359,8 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       ui = ctx.hasUI ? ctx : null;
       const unsafe = unsafeProjectFiles(project);
       if (unsafe) { ctx.ui.notify(unsafe, 'error'); console.error(`ironharness: ${unsafe}`); process.exit(1); }
-      start().then(offerRepo).catch(e => ctx.ui.notify(`Sandbox failed to start: ${e.message}`, 'error'));
+      // Warm the sandbox up without holding the prompt back. `ui` is null again if the session has ended.
+      start().then(offerRepo).catch(e => ui?.ui.notify(`Sandbox failed to start: ${e.message}`, 'error'));
       footer();
       if (!ui) return;
       ui.ui.onTerminalInput(data => {
@@ -373,6 +374,7 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       if (dictation) await stopDictation(ui, true);
       ui = null;
       if (event.reason !== 'quit') return;
+      await ready?.catch(() => {}); // don't tear down half-started containers
       await sandbox.stop();
       await proxy.stop();
       ready = null;
