@@ -140,6 +140,8 @@ export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag(
   const mounts = new Map(); // host path -> 'ro' | 'rw'
   let gate = null, box = null, proxyUrl = null, target = null, startedKey = null, generation = 0;
   let active = 0, idle = [], lock = Promise.resolve();
+  let wanted = [];                 // ports on your computer that should answer on the sandbox's localhost
+  const forwarding = new Set();
 
   const mountKey = () => JSON.stringify([...mounts]);
 
@@ -181,6 +183,22 @@ export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag(
     await docker(['network', 'connect', network, gateName]);
   }
 
+  // Make localhost:<port> inside match `wanted`. If something in the sandbox already holds a port,
+  // that wins and the forwarder gives up.
+  async function syncForwards() {
+    const inBox = (script, port) => docker(['exec', `${name}-${generation}`, 'bash', '-c', script, 'ih', String(port)]).catch(() => {});
+    for (const port of [...forwarding]) {
+      if (wanted.includes(port)) continue;
+      await inBox('pkill -f "ih-forward $1\\$"', port);
+      forwarding.delete(port);
+    }
+    for (const port of wanted) {
+      if (forwarding.has(port)) continue;
+      await inBox('log=/tmp/.ih-forward-$1.log; setsid ih-forward "$1" >$log 2>&1 </dev/null & for i in $(seq 60); do [ -s $log ] && break; sleep 0.05; done', port);
+      forwarding.add(port);
+    }
+  }
+
   // (Re)start the sandbox if it isn't running with the current mounts. Waits for running commands.
   function ensure() {
     const run = lock.then(async () => {
@@ -193,6 +211,8 @@ export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag(
       generation++;
       box = await attached(`${name}-${generation}`, runArgs(), 'ready');
       startedKey = key;
+      forwarding.clear();
+      await syncForwards();
     });
     lock = run.catch(() => {});
     return run;
@@ -220,6 +240,13 @@ export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag(
       return best && best[1];
     },
     share(p, mode) { mounts.set(p, mode); },
+    /** Which ports on your computer appear on the sandbox's own localhost. */
+    forward(ports) {
+      wanted = [...ports];
+      const run = lock.then(() => alive(box) ? syncForwards() : null);
+      lock = run.catch(() => {});
+      return run;
+    },
     unshare(p) { return mounts.delete(p); },
 
     /** Connect the network: everything goes to the proxy on this Mac's `port`, authenticated by `token`. */

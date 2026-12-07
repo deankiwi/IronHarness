@@ -51,7 +51,9 @@ test('ih end to end', { skip, timeout: 600_000 }, async t => {
     assert.match(await ih(tool('read', { path: 'a.txt' })), /inside-content/);
   });
   await t.test('git works, but what it would run on your Mac is protected', async () => {
-    assert.match(await bash('git status --short; echo x > .git/hooks/pre-commit'), /a\.txt[\s\S]*Read-only file system/);
+    const out = await bash('git status --short; echo x > .git/hooks/pre-commit'); // stdout and stderr: either order
+    assert.match(out, /a\.txt/);
+    assert.match(out, /Read-only file system/);
     assert.match(await bash('mv .git .gitold 2>&1; git config core.fsmonitor evil 2>&1'), /busy[\s\S]*(could not|Read-only|busy)/i);
     assert.ok(fs.existsSync(path.join(project, '.git/HEAD')) && !fs.existsSync(path.join(project, '.gitold')));
     assert.ok(!fs.readFileSync(path.join(project, '.git/config'), 'utf8').includes('fsmonitor'));
@@ -81,6 +83,10 @@ test('ih end to end', { skip, timeout: 600_000 }, async t => {
       const reach = `curl -sS http://host.docker.internal:${port}/ 2>&1`;
       assert.doesNotMatch(await bash(reach), /from-the-mac/);
       assert.match(await ihWith(['--mac', String(port)], tool('bash', { command: reach })), /from-the-mac/);
+      // An opened port is also plain localhost, on both loopback addresses, with no proxy settings involved.
+      const local = `curl -sS --noproxy "*" http://localhost:${port}/ ; curl -sS -g --noproxy "*" "http://[::1]:${port}/"`;
+      assert.match(await ihWith(['--mac', String(port)], tool('bash', { command: local })), /from-the-macfrom-the-mac/);
+      assert.doesNotMatch(await bash(local), /from-the-mac/, 'not without opening it');
       // A raw TCP client, as a database driver would be.
       const raw = `ih-forward ${port} 7000 >/dev/null 2>&1 & sleep 1; curl -sS --noproxy "*" http://localhost:7000/; kill %1`;
       assert.match(await ihWith(['--mac', 'all'], tool('bash', { command: raw })), /from-the-mac/);

@@ -7,7 +7,7 @@ const [port, local = port] = process.argv.slice(2).map(Number);
 if (!port) { console.error('usage: ih-forward <port> [local-port]'); process.exit(2); }
 const proxy = new URL(process.env.HTTPS_PROXY);
 const auth = Buffer.from(`${proxy.username}:${proxy.password}`).toString('base64');
-net.createServer(client => {
+const forward = client => {
   client.pause();
   const up = net.connect(Number(proxy.port), proxy.hostname);
   const end = () => { client.destroy(); up.destroy(); };
@@ -25,5 +25,10 @@ net.createServer(client => {
     up.pipe(client); client.pipe(up); client.resume();
   };
   up.on('data', onHead);
-}).listen(local, '127.0.0.1', () => console.log(`ih-forward: localhost:${local} -> port ${port} on the user's computer`))
-  .on('error', e => { console.error(`ih-forward: ${e.message}`); process.exit(1); });
+};
+// Both loopback addresses: some programs try ::1 first for "localhost".
+net.createServer(forward).on('error', e => { console.error(`ih-forward: ${e.message}`); process.exit(1); })
+  .listen(local, '127.0.0.1', () => {
+    const ready = () => console.log(`ih-forward: localhost:${local} -> port ${port} on the user's computer`);
+    net.createServer(forward).on('error', ready).listen(local, '::1', ready);
+  });

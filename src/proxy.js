@@ -240,9 +240,17 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
       if (r.action === 'pass' || r.action === 'allow') finish(e, 'allowed');
       else if (r.action === 'deny') finish(e, r.reason);
     }
+    ev.emit('rules');
   }
 
   const state = () => ({ mode: me.mode, mac: me.mac, allow: [...me.allow], block: [...me.block], ports: [...me.ports] });
+
+  /** Ports on this computer that have been opened by number (not just covered by "all"). */
+  function openPorts() {
+    if (me.mac === 'off') return [];
+    const all = [...me.ports, ...(me.mode === 'locked' ? [] : saved().mac_ports)];
+    return [...new Set(all)].filter(p => !me.blockedPorts.has(p)).sort((a, b) => a - b);
+  }
 
   // ---- upload limit ----
   // TLS hides *what* is sent but not how much, and an agent that is quietly pushing a codebase
@@ -376,7 +384,7 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
 
   Object.defineProperty(ev, 'port', { get: () => server?.address()?.port });
   return Object.assign(ev, {
-    decide, set, setMode, setMac, state, raiseBudget,
+    decide, set, setMode, setMac, state, openPorts, raiseBudget,
     listPending: () => [...pending.values()].map(({ id, host, port, mac, ts }) => ({ id, host, port, mac, ts })),
     async start() {
       server = http.createServer(onRequest);

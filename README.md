@@ -67,8 +67,12 @@ A `locked` agent ignores your saved sites and ports, and its Mac access is off u
 
 Removing or blocking also cuts connections that are already open. `*.example.com` matches subdomains only.
 
-Inside the sandbox `localhost` is the sandbox itself. Your Mac is `host.docker.internal:<port>`; for databases and
-other non-HTTP services the agent runs `ih-forward <port>` first.
+**Ports you open by number work as `localhost`.** With `--mac 3000,5432` (or `/sandbox mac 3000`, `ih allow
+mac:3000`, or "Yes" to the prompt), `localhost:3000` in the sandbox is port 3000 on your Mac, for any protocol, so
+documentation written for your machine just works. The agent can't also run its own server on that port.
+
+Otherwise `localhost` is the sandbox itself, and your Mac is `host.docker.internal:<port>` (or `ih-forward <port>`
+for non-HTTP). With `--mac ask` that first use is what raises the question; `--mac all` doesn't mirror every port.
 
 Agents don't affect each other's rules, but two things are shared: saved lists (`always` / `ih allow`) and installed
 tools in `~/.ironharness/tools`, so don't let a wide-open agent install things you wouldn't want a tight one to run.
