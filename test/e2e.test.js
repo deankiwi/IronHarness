@@ -21,8 +21,9 @@ test('ih end to end', { skip, timeout: 600_000 }, async t => {
   fs.writeFileSync(path.join(project, 'a.txt'), 'inside-content\n');
   fs.writeFileSync(outside, 'outside-content\n');
   execFileSync('git', ['init', '-q', project]);
+  fs.writeFileSync(path.join(root, 'gitconfig'), '[user]\n\tname = Test\n\temail = test@example.com\n');
   const model = await startMockModel();
-  const env = { ...process.env, IRONHARNESS_HOME: path.join(root, 'ih'), PI_CODING_AGENT_DIR: mockPiDir(model.address().port, fs.mkdtempSync(path.join(root, 'pi-'))), FAKE_API_KEY: 'sk-should-not-leak' };
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: path.join(root, 'gitconfig'), IRONHARNESS_HOME: path.join(root, 'ih'), PI_CODING_AGENT_DIR: mockPiDir(model.address().port, fs.mkdtempSync(path.join(root, 'pi-'))), FAKE_API_KEY: 'sk-should-not-leak' };
   t.after(() => { model.close(); fs.rmSync(root, { recursive: true, force: true }); });
 
   const ih = (...prompt) => new Promise((resolve, reject) => {
@@ -48,8 +49,13 @@ test('ih end to end', { skip, timeout: 600_000 }, async t => {
     assert.equal(fs.readFileSync(path.join(project, 'sub dir/b.txt'), 'utf8'), 'two\n');
     assert.match(await ih(tool('read', { path: 'a.txt' })), /inside-content/);
   });
-  await t.test('git works but its hooks are read-only', async () => {
+  await t.test('git works, but what it would run on your Mac is protected', async () => {
     assert.match(await bash('git status --short; echo x > .git/hooks/pre-commit'), /a\.txt[\s\S]*Read-only file system/);
+    assert.match(await bash('mv .git .gitold 2>&1; git config core.fsmonitor evil 2>&1'), /busy[\s\S]*(could not|Read-only|busy)/i);
+    assert.ok(fs.existsSync(path.join(project, '.git/HEAD')) && !fs.existsSync(path.join(project, '.gitold')));
+    assert.ok(!fs.readFileSync(path.join(project, '.git/config'), 'utf8').includes('fsmonitor'));
+    await bash('git add -A && git commit -qm from-sandbox');
+    assert.match(execFileSync('git', ['-C', project, 'log', '--oneline']).toString(), /from-sandbox/, 'committing still works');
   });
   await t.test('the rest of your Mac is refused, including through links', async () => {
     for (const p of [outside, '~/.ssh/config']) {

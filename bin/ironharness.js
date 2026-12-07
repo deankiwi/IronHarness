@@ -78,7 +78,8 @@ async function run(args) {
   let project;
   try { project = checkShare(process.cwd(), { ironHome: paths.home }).path; }
   catch (e) { die(`${e.message}.\n    cd into a project folder and run ih there.`); }
-  const unsafe = unsafeProjectFiles(project);
+  const repo = outerRepo(project);
+  const unsafe = unsafeProjectFiles(project, repo);
   if (unsafe) die(unsafe);
   await needDocker();
   if (!await box.imageReady()) {
@@ -87,7 +88,7 @@ async function run(args) {
   }
   const { piSdk, setupCli, tui } = await loadPi();
   const { createExtension, TOOLS } = await import('../src/extension.js');
-  const factory = createExtension({ piSdk, tui, paths, project, repo: outerRepo(project), env: gitIdentity() });
+  const factory = createExtension({ piSdk, tui, paths, project, repo, env: gitIdentity() });
   setupCli();
   // Only IronHarness's sandboxed tools exist: no other extensions (MCP, codemode, …), no project
   // .pi config, no skills (their files live outside the sandbox).
@@ -120,7 +121,8 @@ const commands = {
   async 'voice-setup'() {
     const paths = homePaths();
     const { createPolicy } = await import('../src/policy.js');
-    const { model } = createPolicy(paths).get().voice;
+    const { model: set } = createPolicy(paths).get().voice;
+    const model = /^ggml-[\w.-]+\.bin$/.test(set) ? set : 'ggml-small.en.bin';
     const dest = path.join(paths.models, model);
     if (!fs.existsSync(dest)) {
       console.log(`Downloading ${model} to ${dest}…`);

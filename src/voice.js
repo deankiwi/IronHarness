@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+const DEFAULT_MODEL = 'ggml-small.en.bin';
 const RATE = 16000;
 const MAX_SECONDS = 180;       // a forgotten recording stops itself
 const PARTIAL_SECONDS = 25;    // live text only re-transcribes the tail
@@ -25,13 +26,16 @@ export const cleanTranscript = s => String(s).replace(/\[[\d:. ->]+\]|\[[A-Z_ ]+
 export function createVoice({ config, modelsDir, ffmpeg = process.env.IRONHARNESS_FFMPEG || 'ffmpeg' }) {
   let rec = null;
 
+  // Only a local whisper.cpp model file counts; older settings may name a cloud model here.
+  const modelFile = c => path.join(modelsDir, /^ggml-[\w.-]+\.bin$/.test(c.model) ? c.model : DEFAULT_MODEL);
+
   /** What's missing before dictation can work, or null. */
   function problem() {
     if (!which(ffmpeg) && !fs.existsSync(ffmpeg)) return 'ffmpeg is not installed: brew install ffmpeg';
     const c = config();
     if (c.command) return null;
     if (!which('whisper-cli')) return 'whisper.cpp is not installed: brew install whisper-cpp';
-    if (!fs.existsSync(path.join(modelsDir, c.model))) return 'speech model missing: run `ih voice-setup`';
+    if (!fs.existsSync(modelFile(c))) return 'speech model missing: run `ih voice-setup`';
     return null;
   }
 
@@ -43,7 +47,7 @@ export function createVoice({ config, modelsDir, ffmpeg = process.env.IRONHARNES
     // A custom command gets the WAV path in place of {wav}; the default runs whisper.cpp.
     const [bin, args] = c.command
       ? ['/bin/sh', ['-c', c.command.includes('{wav}') ? c.command.split('{wav}').join('"$0"') : `${c.command} "$0"`, file]]
-      : [which('whisper-cli'), ['-m', path.join(modelsDir, c.model), '-nt', '-np', ...(c.language ? ['-l', c.language] : []), '-f', file]];
+      : [which('whisper-cli'), ['-m', modelFile(c), '-nt', '-np', ...(c.language ? ['-l', c.language] : []), '-f', file]];
     try {
       const out = await new Promise((res, rej) => execFile(bin, args, { timeout: 120_000, maxBuffer: 4e6 },
         (e, so, se) => e ? rej(new Error(`transcription failed: ${(se || e.message).trim().split('\n').pop()}`)) : res(so)));

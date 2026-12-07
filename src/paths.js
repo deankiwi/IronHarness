@@ -12,7 +12,9 @@ const SYSTEM_DIRS = ['/System', '/usr', '/bin', '/sbin', '/etc', '/private/etc',
 const IMAGE_DIRS = /^\/(bin|boot|dev|etc|home|ih|lib\w*|mnt|opt|proc|root|run|sbin|sys|tmp|usr|var)?(\/|$)/;
 
 export const within = (p, dir) => p === dir || p.startsWith(dir.endsWith('/') ? dir : dir + '/');
-const real = p => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+// .native returns the name as stored on disk, so ~/.SSH can't slip past a rule about ~/.ssh.
+export const realPath = p => fs.realpathSync.native(p);
+const real = p => { try { return realPath(p); } catch { return path.resolve(p); } };
 
 /** Normalise what people paste or drag: ~, quotes, "\ " escapes from Terminal, file:// URLs. */
 export function cleanPath(raw, { home = os.homedir(), cwd = process.cwd() } = {}) {
@@ -30,7 +32,7 @@ export function checkShare(raw, { home = os.homedir(), cwd, ironHome } = {}) {
   const p = cleanPath(raw, { home, cwd });
   if (!p) throw new Error('no path given');
   let rp;
-  try { rp = fs.realpathSync(p); } catch { throw new Error(`${p} does not exist`); }
+  try { rp = realPath(p); } catch { throw new Error(`${p} does not exist`); }
   const st = fs.statSync(rp);
   if (!st.isDirectory() && !st.isFile()) throw new Error('only regular files and folders can be shared');
   const h = real(home);

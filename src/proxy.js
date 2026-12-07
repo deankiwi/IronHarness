@@ -81,6 +81,10 @@ export function create({ store, pendingTimeoutMs = PENDING_MS, lookup, listen = 
     if (anyMatch(p.deny, host)) return { action: 'deny', reason: 'deny-list' };
     const ob = overBudget.get(host);
     if (ob) { if (ob.until > Date.now()) return { action: 'deny', reason: 'upload-budget' }; overBudget.delete(host); }
+    if (session.get(host) === 'deny') return { action: 'deny', reason: 'user-deny' };
+    const via = session.get(host) === 'allow' ? 'session' : anyMatch(p.allow, host) ? 'allow' : tempMatch(p.temp, host) ? 'temp' : null;
+    // Ask before resolving: a name can carry data to whoever runs its DNS server.
+    if (!via && !p.lan_default) return { action: 'pending' };
     let addrs;
     try { addrs = net.isIP(host) ? [host] : await resolve(host); }
     catch { return { action: 'deny', reason: 'dns-fail' }; }
@@ -89,12 +93,9 @@ export function create({ store, pendingTimeoutMs = PENDING_MS, lookup, listen = 
     // DNS rebinding guard: a public-looking name pointing at the LAN.
     if (!p.lan_default && anyPrivate && !isLocalName(host)) return { action: 'deny', reason: 'rebind' };
     const addr = addrs[0];
-    if (session.get(host) === 'deny') return { action: 'deny', reason: 'user-deny' };
-    if (session.get(host) === 'allow') return { action: 'allow', reason: 'session', via: 'session', addr };
-    if (anyMatch(p.allow, host)) return { action: 'allow', reason: 'allow-list', via: 'allow', addr };
-    if (tempMatch(p.temp, host)) return { action: 'allow', reason: 'temp', via: 'temp', addr };
-    if (p.lan_default && allPrivate) return { action: 'allow', reason: 'lan', via: 'lan', addr };
-    return { action: 'pending', addr };
+    if (via) return { action: 'allow', reason: via, via, addr };
+    if (allPrivate) return { action: 'allow', reason: 'lan', via: 'lan', addr };
+    return { action: 'pending' };
   }
 
   // Resolve a decision, waiting for the user if needed. Returns final decision.
@@ -286,6 +287,10 @@ export function create({ store, pendingTimeoutMs = PENDING_MS, lookup, listen = 
     }
     const headers = { ...req.headers };
     for (const h of ['proxy-connection', 'proxy-authorization', 'connection', 'keep-alive']) delete headers[h];
+    headers.host = u.host; // the name you approved, not one the client slipped into the header
+    // Without TLS the address and headers can carry data too, so they count as sent.
+    addUpload(host, req.url.length + req.rawHeaders.join('').length);
+    if (overBudget.has(host)) { res.writeHead(403, { 'x-ih-reason': 'upload-budget' }); return res.end(note(host, port, 'upload-budget') + '\n'); }
     const opts = { method: req.method, path: u.pathname + u.search, headers, agent: false, host: d.addr, port };
     const up = http.request(opts, r => { res.writeHead(r.statusCode, r.headers); r.pipe(res); });
     up.on('error', () => { if (!res.headersSent) { res.writeHead(502, { 'x-ih-reason': 'upstream' }); res.end(); } else res.destroy(); });

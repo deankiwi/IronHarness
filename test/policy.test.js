@@ -38,6 +38,7 @@ test('secrets, the home folder and system folders can never be shared', t => {
   fs.symlinkSync(path.join(home, '.ssh'), path.join(home, 'proj/sneaky'));
   assert.equal(checkShare(path.join(home, 'proj'), { home }).dir, true);
   for (const bad of ['', '.ssh', '.ssh/id_rsa', '.pi', 'proj/sneaky']) assert.throws(() => checkShare(path.join(home, bad), { home }), undefined, bad);
+  if (process.platform === 'darwin') for (const bad of ['.SSH', '.Pi/']) assert.throws(() => checkShare(path.join(home, bad), { home }), /protected/, bad);
   for (const bad of ['/', '/etc', '/usr/bin', path.dirname(home)]) assert.throws(() => checkShare(bad, { home }), undefined, bad);
 });
 
@@ -49,6 +50,13 @@ test('project files pi would follow out of the project are refused', t => {
   fs.rmSync(path.join(dir, 'CLAUDE.md'));
   fs.symlinkSync('/etc/hosts', path.join(dir, 'CLAUDE.md'));
   assert.match(unsafeProjectFiles(dir), /outside the project/);
+  fs.rmSync(path.join(dir, 'CLAUDE.md'));
+  fs.symlinkSync('/etc/hosts', path.join(dir, 'AGENTS.override.md'));
+  assert.match(unsafeProjectFiles(dir), /outside the project/);
+  fs.rmSync(path.join(dir, 'AGENTS.override.md'));
+  fs.mkdirSync(path.join(dir, 'sub'));
+  fs.symlinkSync('/etc/hosts', path.join(dir, 'CLAUDE.md'));
+  assert.match(unsafeProjectFiles(path.join(dir, 'sub'), dir), /outside the project/, 'folders of a shared repository count');
   fs.rmSync(path.join(dir, 'CLAUDE.md'));
   fs.mkdirSync(path.join(dir, '.pi'));
   fs.writeFileSync(path.join(dir, '.pi/settings.json'), '{"sessionDir":"/tmp/x"}');

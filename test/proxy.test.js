@@ -67,6 +67,30 @@ test('deny list and the network switch win over everything', async t => {
   assert.equal((await get(A)).reason, 'network-off');
 });
 
+test('nothing is looked up until you have said yes', async t => {
+  const { policy, proxy: _ } = await setup(t);
+  let looked = 0;
+  const proxy = create({ store: policy, pendingTimeoutMs: 100, lookup: async () => { looked++; return ['127.0.0.1']; } });
+  await proxy.start(); t.after(() => proxy.stop());
+  const port = policy.get().network.ports[0];
+  await new Promise(done => http.get({ host: '127.0.0.1', port: proxy.port, path: `http://secret-data.example.com:${port}/` }, r => r.resume().on('end', done)));
+  assert.equal(looked, 0);
+});
+
+test('on plain HTTP the Host header is the approved name, and long addresses count as upload', async t => {
+  const { policy, proxy } = await setup(t);
+  let seen;
+  const upstream = http.createServer((req, res) => { seen = req.headers.host; res.end('ok'); });
+  await new Promise(r => upstream.listen(0, '127.0.0.1', r)); t.after(() => upstream.close());
+  const port = upstream.address().port;
+  policy.update(p => { p.network.ports = [port]; p.network.allow = [A]; p.network.upload_kb = 4; });
+  const send = q => new Promise(done => http.get({ host: '127.0.0.1', port: proxy.port, path: `http://${A}:${port}/?${q}`,
+    headers: { host: 'other.example', 'proxy-authorization': 'Basic ' + Buffer.from('ih:tok').toString('base64') } }, r => { r.resume(); r.on('end', () => done(r.statusCode)); }));
+  assert.equal(await send('x'), 200);
+  assert.equal(seen, `${A}:${port}`);
+  assert.equal(await send('x'.repeat(8000)), 403);
+});
+
 test('wildcards match subdomains only', () => {
   assert.ok(hostMatches('*.example.com', 'a.example.com'));
   assert.ok(!hostMatches('*.example.com', 'example.com'));

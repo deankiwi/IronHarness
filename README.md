@@ -47,7 +47,8 @@ Docker:    sandbox ── internal network ── gate
 ```
 
 - The sandbox is non-root, all capabilities dropped, read-only root, no network of its own, memory/CPU/pid limits.
-- Your project is bind-mounted at its real path, so pasted paths work. `.git/hooks` and `.git/config` are read-only.
+- Your project is bind-mounted at its real path, so pasted paths work. Git hooks and config are read-only, so
+  commits and branches work but `git remote add` and `git push -u` don't (do those yourself).
 - Tools it installs (`npm -g`, `pip --user`, `uv tool`, `go`/`cargo install`) persist in `~/.ironharness/tools`.
 - Only `read`, `write`, `edit`, `bash` and `request_access` exist. Other pi extensions, MCP, skills and project `.pi` config are off.
 - Settings: `~/.ironharness/policy.json` (allowed and blocked sites, shares, upload limit, voice key, limits). Log: `~/.ironharness/log.jsonl`.
@@ -57,6 +58,8 @@ Docker:    sandbox ── internal network ── gate
 - This guards against an eager agent making mistakes, not a determined attacker.
 - pi itself runs on your Mac. The model can only act through the sandboxed tools, but that rests on pi behaving.
 - The agent can change anything in the project, including scripts you might later run on your Mac. Review before running.
+- The git protection covers the repository (and submodules) you start in. A repository the agent creates, or one
+  nested in a subfolder, isn't covered.
 - Sites are filtered by host name; TLS isn't inspected. The upload limit is a tripwire, not a guarantee.
 - What the model reads goes to your model provider.
 - Sharing something new restarts the sandbox: background processes stop and `/tmp` is emptied.

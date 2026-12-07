@@ -9,7 +9,7 @@ import { createPolicy } from './policy.js';
 import { create as createProxy, normHost } from './proxy.js';
 import { createSandbox } from './sandbox.js';
 import { createVoice } from './voice.js';
-import { checkShare, within } from './paths.js';
+import { checkShare, realPath, within } from './paths.js';
 import { unsafeProjectFiles } from './guard.js';
 
 export const TOOLS = ['read', 'write', 'edit', 'bash', 'request_access'];
@@ -31,13 +31,18 @@ Your tools (bash, read, write, edit) run inside a Linux container on the user's 
   or request_access before using it from bash.
 - Network access goes through a proxy; the user is asked about each new site. A command that reaches a new
   site pauses until they answer.
-- git hooks and .git/config are read-only. There is no apt or sudo; install tools with npm install -g,
+- git hooks and .git/config are read-only (so e.g. "git remote add" and "git push -u" fail). There is no apt or sudo; install tools with npm install -g,
   pip install --user, uv tool install, go install or cargo install (they persist between sessions).
 - If something is refused, do not look for another route. Say what you needed and why, and let the user decide.
 - Do not send the user's files or code anywhere unless they asked for exactly that.
 `;
 
-const tilde = p => { const h = os.homedir(); return within(p, h) ? '~' + p.slice(h.length) : p; };
+// Dialog text can come from the agent (its reason, file names it chose). Control characters could
+// repaint the question you are answering.
+export const clean = s => String(s).replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, ' ').trim();
+const tilde = p => { const h = os.homedir(); return clean(within(p, h) ? '~' + p.slice(h.length) : p); };
+// A question can appear while you're typing; ignore Enter for a moment so it isn't answered by accident.
+const SETTLE_MS = 700;
 
 export function createExtension({ piSdk, tui, paths, project, repo = null, env = {} }) {
   const policy = createPolicy(paths);
@@ -51,6 +56,9 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
   let ready = null;
   let queue = Promise.resolve();
   const refused = new Set(); // paths you said no to, so you aren't asked again and again
+  let askedAt = 0;
+
+  const ask = (title, options, opts) => { askedAt = Date.now(); return ui.ui.select(title, options, opts); };
 
   sandbox.share(project, 'rw');
   for (const s of policy.get().shares[project] || []) {
@@ -111,7 +119,7 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
   }
 
   /** Ask to mount `target` (an existing, vetted host path). Returns true once it is available. */
-  function askShare(target, want, why) {
+  function askShare(target, want, note) {
     return inTurn(async () => {
       const have = sandbox.modeOf(target);
       if (have === 'rw' || (have && want === 'ro')) return true;
@@ -121,7 +129,7 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       const ALWAYS = 'Yes, always for this project';
       const RW = 'Yes, and let it make changes';
       const NO = 'No';
-      const answer = await ui.ui.select(`Let the agent ${verb} ${tilde(target)}?${why ? `\n${why}` : ''}`,
+      const answer = await ask(`Let the agent ${verb} ${tilde(target)}?${note ? `\n${note}` : ''}`,
         want === 'rw' ? [YES, ALWAYS, NO] : [YES, ALWAYS, RW, NO]);
       if (!answer || answer === NO) {
         if (answer === NO) refused.add(`${want}:${target}`);
@@ -142,7 +150,7 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
     // Resolve symlinks as far as the path exists, so the question names what would really be opened.
     let head = p, tail = '';
     while (head !== path.dirname(head) && !fs.existsSync(head)) { tail = path.join(path.basename(head), tail); head = path.dirname(head); }
-    const real = fs.realpathSync(head);
+    const real = realPath(head);
     const full = tail ? path.join(real, tail) : real;
     const have = sandbox.modeOf(full);
     if (have === 'rw' || (have && want === 'ro')) return full;
@@ -186,7 +194,8 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
     // `env` from pi is deliberately ignored: it is your Mac's environment, keys and all.
     exec: async (command, cwd, { onData, signal, timeout }) => {
       await start();
-      if (!sandbox.modeOf(cwd) && !await askShare(cwd, 'rw')) throw new Error(REFUSED(`The user has not shared ${cwd}.`));
+      // A resumed session can come from another folder; it gets the same checks as any other path.
+      if (!sandbox.modeOf(cwd)) cwd = await access(cwd, 'rw');
       return sandbox.shell(command, cwd, { onData, signal, timeout });
     },
   };
@@ -204,7 +213,7 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       const ALWAYS = "Yes, and don't ask again";
       const NO = 'No';
       try {
-        const answer = await ui.ui.select(`Let the agent connect to ${host}${port === 443 || port === 80 ? '' : ':' + port}?`, [YES, ALWAYS, NO], { signal: gone.signal });
+        const answer = await ask(`Let the agent connect to ${clean(host)}${port === 443 || port === 80 ? '' : ':' + port}?`, [YES, ALWAYS, NO], { signal: gone.signal });
         if (gone.signal.aborted) return;
         if (answer === YES) proxy.decide(id, 'session');
         else if (answer === ALWAYS) proxy.decide(id, 'allow');
@@ -218,7 +227,7 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
     if (a.kind !== 'upload-budget') return ui.ui.notify(a.message, 'warning');
     inTurn(async () => {
       const MORE = 'Let it send up to 20 MB';
-      const answer = await ui.ui.select(a.message, ['Keep it blocked', MORE]);
+      const answer = await ask(clean(a.message), ['Keep it blocked', MORE]);
       if (answer === MORE) proxy.raiseBudget(a.host, 20 * 1024);
     });
   });
@@ -344,7 +353,7 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
         await start();
         const { path: target } = checkShare(params.path, { cwd: ctx.cwd, ironHome: paths.home });
         const want = params.write ? 'rw' : 'ro';
-        const ok = await askShare(target, want, params.reason ? String(params.reason).slice(0, 200) : '');
+        const ok = await askShare(target, want, params.reason ? `Agent says: "${clean(params.reason).slice(0, 200)}"` : '');
         if (!ok) throw new Error(REFUSED(`The user has not given access to ${target}.`));
         return { content: [{ type: 'text', text: `${target} is now available (${sandbox.modeOf(target) === 'rw' ? 'read and write' : 'read only'}) at that same path.` }], details: {} };
       },
@@ -357,7 +366,7 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
 
     pi.on('session_start', async (_event, ctx) => {
       ui = ctx.hasUI ? ctx : null;
-      const unsafe = unsafeProjectFiles(project);
+      const unsafe = unsafeProjectFiles(project, repo);
       if (unsafe) { ctx.ui.notify(unsafe, 'error'); console.error(`ironharness: ${unsafe}`); process.exit(1); }
       // Warm the sandbox up without holding the prompt back. `ui` is null again if the session has ended.
       start().then(offerRepo).catch(e => ui?.ui.notify(`Sandbox failed to start: ${e.message}`, 'error'));
@@ -365,6 +374,7 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       if (!ui) return;
       ui.ui.onTerminalInput(data => {
         if (tui.isKeyRelease(data)) return;
+        if (Date.now() - askedAt < SETTLE_MS && tui.matchesKey(data, 'enter')) return { consume: true };
         if (tui.matchesKey(data, policy.get().voice.key)) { toggleDictation(ctx); return { consume: true }; }
         if (dictation && tui.matchesKey(data, 'escape')) { stopDictation(ctx, true); return { consume: true }; }
       });

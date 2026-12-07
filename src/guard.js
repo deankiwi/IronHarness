@@ -3,20 +3,27 @@
 // The agent can edit the project, so make sure neither points outside it.
 import fs from 'node:fs';
 import path from 'node:path';
-import { within } from './paths.js';
+import { within, realPath } from './paths.js';
 
-export function unsafeProjectFiles(project) {
-  for (const name of fs.readdirSync(project)) {
-    if (!/^(agents|claude)(\.local)?\.md$/i.test(name)) continue;
-    const p = path.join(project, name);
-    try {
-      if (fs.lstatSync(p).isSymbolicLink() && !within(fs.realpathSync(p), project))
-        return `${p} is a link to a file outside the project. pi would read it on your Mac; remove the link first.`;
-    } catch { /* dangling link: nothing to read */ }
+// Everything pi will load as context, in whatever letter case (macOS doesn't care).
+const CONTEXT = /^(agents(\.override)?|claude)\.md$/i;
+
+/** `repo` is the enclosing repository, if the agent may be given it: pi reads its folders too. */
+export function unsafeProjectFiles(project, repo = null) {
+  const top = repo && within(project, repo) ? repo : project;
+  for (let dir = project; within(dir, top); dir = path.dirname(dir)) {
+    for (const name of fs.readdirSync(dir)) {
+      if (!CONTEXT.test(name)) continue;
+      const p = path.join(dir, name);
+      let target;
+      try { if (!fs.lstatSync(p).isSymbolicLink()) continue; target = realPath(p); } catch { continue; } // dangling: nothing to read
+      if (!within(target, top)) return `${p} is a link to a file outside the project. pi would read it on your Mac; remove the link first.`;
+    }
+    const settings = path.join(dir, '.pi', 'settings.json');
+    let text = '';
+    try { text = fs.readFileSync(settings, 'utf8'); } catch { /* none */ }
+    if (/sessionDir|\\u/.test(text)) return `${settings} sets where pi writes sessions. Remove "sessionDir" from it first.`;
+    if (dir === path.dirname(dir)) break;
   }
-  const settings = path.join(project, '.pi', 'settings.json');
-  let text;
-  try { text = fs.readFileSync(settings, 'utf8'); } catch { return null; }
-  if (/sessionDir|\\u/.test(text)) return `${settings} sets where pi writes sessions. Remove "sessionDir" from it first.`;
   return null;
 }

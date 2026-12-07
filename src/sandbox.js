@@ -102,13 +102,35 @@ const TOOL_ENV = {
 };
 
 /**
- * Parts of a writable folder that run code on your Mac later (git hooks and config), mounted
- * read-only on top so a sandboxed command can't plant something that escapes.
+ * Extra mounts that go on top of a writable folder, protecting what git would later run on your
+ * Mac (hooks, and config such as core.fsmonitor). `.git` becomes a mount point of its own so it
+ * can't be renamed out of the way and replaced.
  */
-export function guarded(dir) {
-  return ['.git/hooks', '.git/config'].map(r => path.join(dir, r)).filter(p => {
-    try { return fs.realpathSync(p) === p; } catch { return false; }
-  });
+export function guards(dir) {
+  const out = [];
+  const real = p => { try { return fs.realpathSync(p) === p ? fs.statSync(p) : null; } catch { return null; } };
+  const gitDir = g => {
+    const hooks = path.join(g, 'hooks');
+    try { fs.mkdirSync(hooks); } catch { /* already there */ }
+    for (const p of [hooks, path.join(g, 'config'), path.join(g, 'config.worktree')]) if (real(p)) out.push([p, 'ro']);
+    // Submodules keep their own git dirs (possibly nested by name) under modules/.
+    const walk = (d, depth) => {
+      let names = [];
+      try { names = fs.readdirSync(d); } catch { return; }
+      for (const n of names) {
+        const sub = path.join(d, n);
+        if (!real(sub)?.isDirectory()) continue;
+        if (real(path.join(sub, 'HEAD'))) { out.push([sub, 'rw']); gitDir(sub); } else if (depth < 3) walk(sub, depth + 1);
+      }
+    };
+    walk(path.join(g, 'modules'), 0);
+  };
+  const dotGit = path.join(dir, '.git');
+  const st = real(dotGit);
+  if (st?.isDirectory()) { out.push([dotGit, 'rw']); gitDir(dotGit); }
+  else if (st?.isFile()) out.push([dotGit, 'ro']); // a worktree's pointer: don't let it be repointed
+  else if (real(path.join(dir, 'HEAD')) && real(path.join(dir, 'objects'))) gitDir(dir); // the folder is a git dir itself
+  return out;
 }
 
 /** One session's sandbox. `mounts` are host paths that appear at the same path inside. */
@@ -130,7 +152,7 @@ export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag(
     // Parents before children, so a narrower mount lands on top of a wider one.
     for (const [p, mode] of [...mounts].sort((a, b) => a[0].length - b[0].length)) {
       vols.push('-v', `${p}:${p}${mode === 'ro' ? ':ro' : ''}`);
-      if (mode === 'rw') for (const g of guarded(p)) vols.push('-v', `${g}:${g}:ro`);
+      if (mode === 'rw') for (const [g, m] of guards(p)) if (!mounts.has(g)) vols.push('-v', `${g}:${g}${m === 'ro' ? ':ro' : ''}`);
     }
     return ['--label', 'ironharness=box', '--hostname', 'ironharness', '--network', NETWORK, '--user', '1000:1000', ...HARDEN,
       '--tmpfs', '/tmp:rw,exec,nosuid,nodev,size=1g,mode=1777', '--tmpfs', '/home/node:rw,exec,nosuid,nodev,size=512m,uid=1000,gid=1000,mode=0755',
@@ -174,8 +196,13 @@ export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag(
     return run;
   }
 
-  async function use(fn) {
-    await ensure();
+  async function use(fn, signal) {
+    // A restart waits for running commands; Esc must still be able to give up on that wait.
+    let onAbort;
+    const gaveUp = new Promise((_, reject) => { onAbort = () => reject(new Error('aborted')); signal?.addEventListener('abort', onAbort, { once: true }); });
+    try { await Promise.race([ensure(), gaveUp]); }
+    finally { signal?.removeEventListener('abort', onAbort); }
+    if (signal?.aborted) throw new Error('aborted');
     active++;
     try { return await fn(`${name}-${generation}`); }
     finally { if (--active === 0) { idle.forEach(r => r()); idle = []; } }
@@ -227,7 +254,7 @@ export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag(
           clearTimeout(timer); signal?.removeEventListener('abort', onAbort);
           if (why) reject(new Error(why)); else resolve({ exitCode: code });
         });
-      }));
+      }), signal);
     },
 
     async stop() {
