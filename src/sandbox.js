@@ -4,9 +4,10 @@
 //
 // Both containers expect a heartbeat on stdin from this process and remove themselves when it
 // stops, so nothing is left behind however pi exits (docker doesn't reliably pass on EOF).
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { within } from './paths.js';
@@ -97,8 +98,9 @@ const TOOL_ENV = {
   PYTHONUSERBASE: `${TOOLS_DIR}/py`, PIP_CACHE_DIR: `${TOOLS_DIR}/cache/pip`, PIP_BREAK_SYSTEM_PACKAGES: '1',
   UV_CACHE_DIR: `${TOOLS_DIR}/cache/uv`, UV_TOOL_DIR: `${TOOLS_DIR}/uv/tools`, UV_TOOL_BIN_DIR: `${TOOLS_DIR}/bin`,
   GOPATH: `${TOOLS_DIR}/go`, GOCACHE: `${TOOLS_DIR}/cache/go`, CARGO_HOME: `${TOOLS_DIR}/cargo`, XDG_CACHE_HOME: `${TOOLS_DIR}/cache`,
-  PATH: [`${TOOLS_DIR}/bin`, `${TOOLS_DIR}/npm/bin`, `${TOOLS_DIR}/py/bin`, `${TOOLS_DIR}/go/bin`, `${TOOLS_DIR}/cargo/bin`,
-    '/usr/local/sbin', '/usr/local/bin', '/usr/sbin', '/usr/bin', '/sbin', '/bin'].join(':'),
+  // The image's own folders come first, so nothing installed later can pose as cat, sh or git.
+  PATH: ['/usr/local/sbin', '/usr/local/bin', '/usr/sbin', '/usr/bin', '/sbin', '/bin',
+    `${TOOLS_DIR}/bin`, `${TOOLS_DIR}/npm/bin`, `${TOOLS_DIR}/py/bin`, `${TOOLS_DIR}/go/bin`, `${TOOLS_DIR}/cargo/bin`].join(':'),
 };
 
 /**
@@ -110,9 +112,21 @@ export function guards(dir) {
   const out = [];
   const real = p => { try { return fs.realpathSync(p) === p ? fs.statSync(p) : null; } catch { return null; } };
   const gitDir = g => {
+    // git follows a `commondir` file to a different config (and so to commands it will run). A main
+    // git dir has none, so give it one that points at itself and hold it read-only.
+    try { fs.writeFileSync(path.join(g, 'commondir'), '.\n', { flag: 'wx' }); } catch { /* already there */ }
     const hooks = path.join(g, 'hooks');
     try { fs.mkdirSync(hooks); } catch { /* already there */ }
-    for (const p of [hooks, path.join(g, 'config'), path.join(g, 'config.worktree')]) if (real(p)) out.push([p, 'ro']);
+    for (const p of [hooks, path.join(g, 'commondir'), path.join(g, 'config'), path.join(g, 'config.worktree')]) if (real(p)) out.push([p, 'ro']);
+    // Linked worktrees have pointer files of their own.
+    let trees = [];
+    try { trees = fs.readdirSync(path.join(g, 'worktrees')); } catch { /* none */ }
+    for (const n of trees) {
+      const tree = path.join(g, 'worktrees', n);
+      if (!real(tree)?.isDirectory()) continue;
+      out.push([tree, 'rw']);
+      for (const f of ['commondir', 'gitdir', 'config.worktree']) if (real(path.join(tree, f))) out.push([path.join(tree, f), 'ro']);
+    }
     // Submodules keep their own git dirs (possibly nested by name) under modules/.
     const walk = (d, depth) => {
       let names = [];
@@ -127,10 +141,27 @@ export function guards(dir) {
   };
   const dotGit = path.join(dir, '.git');
   const st = real(dotGit);
-  if (st?.isDirectory()) { out.push([dotGit, 'rw']); gitDir(dotGit); }
+  if (st?.isDirectory()) {
+    out.push([dotGit, 'rw']); gitDir(dotGit);
+    const hooks = customHooks(dir);
+    if (hooks && real(hooks)?.isDirectory()) out.push([hooks, 'ro']);
+  }
   else if (st?.isFile()) out.push([dotGit, 'ro']); // a worktree's pointer: don't let it be repointed
   else if (real(path.join(dir, 'HEAD')) && real(path.join(dir, 'objects'))) gitDir(dir); // the folder is a git dir itself
   return out;
+}
+
+/** The repository's own hooks folder, if it keeps one among your files (husky and friends). */
+function customHooks(dir) {
+  let set;
+  // `config --file` only reads that file; it runs nothing and follows no includes.
+  try { set = execFileSync('git', ['config', '--file', path.join(dir, '.git/config'), '--get', 'core.hooksPath'], { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
+  catch { return null; }
+  if (!set) return null;
+  let hooks = path.resolve(dir, set);
+  // husky's .husky/_ only forwards to the scripts one level up.
+  if (path.basename(hooks) === '_') hooks = path.dirname(hooks);
+  return hooks !== dir && within(hooks, dir) ? hooks : null;
 }
 
 /** One session's sandbox. `mounts` are host paths that appear at the same path inside. */
@@ -158,13 +189,24 @@ export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag(
       vols.push('-v', `${p}:${p}${mode === 'ro' ? ':ro' : ''}`);
       if (mode === 'rw') for (const [g, m] of guards(p)) if (!mounts.has(g)) vols.push('-v', `${g}:${g}${m === 'ro' ? ':ro' : ''}`);
     }
-    return ['--label', 'ironharness=box', '--hostname', 'ironharness', '--network', network, '--user', '1000:1000', ...HARDEN,
+    return ['--label', 'ironharness=box', '--hostname', 'ironharness', '--network', network, '--add-host', 'host.docker.internal:127.0.0.1', '--user', '1000:1000', ...HARDEN,
       '--tmpfs', '/tmp:rw,exec,nosuid,nodev,size=1g,mode=1777', '--tmpfs', '/home/node:rw,exec,nosuid,nodev,size=512m,uid=1000,gid=1000,mode=0755',
       '--pids-limit', String(limits.pids || 512), '--memory', limits.memory || '4g', '--cpus', String(limits.cpus || 4),
       ...vols, '-v', `${toolsDir}:${TOOLS_DIR}`,
-      ...Object.entries(e).flatMap(([k, v]) => ['-e', `${k}=${v}`]),
+      '--env-file', envFile(e),
       tag, 'bash', '-c', 'echo ready; while read -r -t 60 _; do :; done'];
   }
+
+  // The proxy password and your git identity must not show up in `ps`, so they go through a private
+  // file that is deleted once the container is up.
+  let envDir = null;
+  function envFile(vars) {
+    envDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ih-env-'));
+    const file = path.join(envDir, 'env');
+    fs.writeFileSync(file, Object.entries(vars).map(([k, v]) => `${k}=${String(v).replace(/[\r\n]+/g, ' ')}`).join('\n') + '\n', { mode: 0o600 });
+    return file;
+  }
+  const dropEnvFile = () => { if (envDir) fs.rmSync(envDir, { recursive: true, force: true }); envDir = null; };
 
   const removeBox = async () => {
     const old = box; box = null; startedKey = null;
@@ -189,12 +231,12 @@ export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag(
     const inBox = (script, port) => docker(['exec', `${name}-${generation}`, 'bash', '-c', script, 'ih', String(port)]).catch(() => {});
     for (const port of [...forwarding]) {
       if (wanted.includes(port)) continue;
-      await inBox('pkill -f "ih-forward $1\\$"', port);
+      await inBox('pkill -f "ih-forward --listen $1\\$"', port);
       forwarding.delete(port);
     }
     for (const port of wanted) {
       if (forwarding.has(port)) continue;
-      await inBox('log=/tmp/.ih-forward-$1.log; setsid ih-forward "$1" >$log 2>&1 </dev/null & for i in $(seq 60); do [ -s $log ] && break; sleep 0.05; done', port);
+      await inBox('log=/tmp/.ih-forward-$1.log; setsid ih-forward --listen "$1" >$log 2>&1 </dev/null & for i in $(seq 60); do [ -s $log ] && break; sleep 0.05; done', port);
       forwarding.add(port);
     }
   }
@@ -209,7 +251,8 @@ export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag(
       await removeBox();
       const key = mountKey();
       generation++;
-      box = await attached(`${name}-${generation}`, runArgs(), 'ready');
+      try { box = await attached(`${name}-${generation}`, runArgs(), 'ready'); }
+      finally { dropEnvFile(); }
       startedKey = key;
       forwarding.clear();
       await syncForwards();
@@ -277,7 +320,8 @@ export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag(
         const onAbort = () => kill('aborted');
         signal?.addEventListener('abort', onAbort, { once: true });
         child.stdout.on('data', d => onData?.(d));
-        child.stderr.on('data', d => onData?.(d));
+        // After a kill, setsid grumbles about its child; that isn't the command's output.
+        child.stderr.on('data', d => { if (!why) onData?.(d); });
         child.on('error', reject);
         child.on('close', code => {
           clearTimeout(timer); signal?.removeEventListener('abort', onAbort);

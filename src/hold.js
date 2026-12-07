@@ -6,7 +6,7 @@ const name = ({ host, port, mac }) => mac ? `port ${port} on the user's computer
 
 const OUTCOMES = {
   allowed: q => `The user allowed ${name(q)}. If this command already got what it needed from it, carry on. If that part failed or timed out, it was only waiting for the answer: run it again.` +
-    (q.mac ? ` It is at localhost:${q.port} or host.docker.internal:${q.port}.` : ''),
+    (q.mac ? ` Run "ih-forward ${q.port}" if localhost:${q.port} does not connect.` : ''),
   'user-deny': q => `The user did not allow ${name(q)}. This is a deliberate boundary: do not retry or work around it.`,
   'pending-timeout': q => `The user has not answered about ${name(q)}, so it was not allowed. Stop and ask them.`,
 };

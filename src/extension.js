@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createPolicy, DEFAULT_DENY } from './policy.js';
+import { toolsFor } from './home.js';
 import { create as createProxy, NET_MODES, MAC_MODES } from './proxy.js';
 import { createSandbox } from './sandbox.js';
 import { createVoice } from './voice.js';
@@ -31,13 +32,13 @@ Your tools (bash, read, write, edit) run inside a Linux container on the user's 
 - Sharing something new restarts the container: background processes stop and /tmp is emptied.
 - Nothing else on the Mac is visible. To see another file or folder, call read on it (the user is asked)
   or request_access before using it from bash.
-- Network access goes through a proxy the user controls. Depending on their settings a new site is refused,
-  allowed, or asked about. Your command's result is then held until they
-  answer, and an [IronHarness] line says what they decided. (ih-forward accepts connections before that, so a
-  successful local connect does not mean the port was allowed.)
+- Network access goes through a proxy the user controls; the current setting is given below. When they are
+  asked about a connection, your command's result is held until they answer, and an [IronHarness] line says
+  what they decided.
 - localhost is this container, plus any ports on the user's computer listed below, which you use at
-  localhost:<port> as normal. For a port that isn't listed, use host.docker.internal:<port> (HTTP) or run
-  "ih-forward <port> &" first; the user may be asked.
+  localhost:<port> as normal. To reach any other service there (database, dev server…), run
+  "ih-forward <port>" once: it asks the user if needed, then localhost:<port> is that service. Give that
+  command no short timeout, because it waits for their answer.
 - git hooks and .git/config are read-only (so e.g. "git remote add" and "git push -u" fail). There is no apt or sudo; install tools with npm install -g,
   pip install --user, uv tool install, go install or cargo install (they persist between sessions).
 - If something is refused, do not look for another route. Say what you needed and why, and let the user decide.
@@ -51,11 +52,22 @@ const tilde = p => { const h = os.homedir(); return clean(within(p, h) ? '~' + p
 // A question can appear while you're typing; ignore Enter for a moment so it isn't answered by accident.
 const SETTLE_MS = 700;
 
+const NET_NOTE = {
+  off: 'Internet: off. Nothing can be reached and no question is shown to the user.',
+  locked: 'Internet: locked to sites the user chose in advance. No question is ever shown to them; if you need another site, ask them to type /sandbox allow <site>.',
+  ask: 'Internet: a site the user has not allowed yet raises a question for them.',
+  open: 'Internet: any website is reachable.',
+};
+const MAC_NOTE = {
+  off: "Services on the user's computer: off.", listed: "Services on the user's computer: only the ports they opened; no question is shown.",
+  ask: "Services on the user's computer: each new port raises a question for them.", all: "Services on the user's computer: every port is open.",
+};
+
 export function createExtension({ piSdk, tui, paths, project, repo = null, env = {}, network = {} }) {
-  const policy = createPolicy(paths);
+  const policy = createPolicy(paths, { agent: crypto.randomBytes(3).toString('hex'), project });
   const token = crypto.randomBytes(24).toString('hex');
   const proxy = createProxy({ store: policy, auth: token, settings: network });
-  const sandbox = createSandbox({ toolsDir: paths.tools, limits: policy.get().limits, env });
+  const sandbox = createSandbox({ toolsDir: toolsFor(paths, project), limits: policy.get().limits, env });
   const voice = createVoice({ config: () => policy.get().voice, modelsDir: paths.models });
 
   // Survives /new, /resume and /reload: one sandbox for as long as pi is open.
@@ -69,7 +81,10 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
 
   sandbox.share(project, 'rw');
   for (const s of policy.get().shares[project] || []) {
-    try { sandbox.share(checkShare(s.path, { ironHome: paths.home }).path, s.mode); } catch { /* gone or moved */ }
+    try {
+      // Only what you actually approved: not wherever that path has since been made to point.
+      if (checkShare(s.path, { ironHome: paths.home }).path === s.path) sandbox.share(s.path, s.mode);
+    } catch { /* gone or moved */ }
   }
 
   function start() {
@@ -78,6 +93,8 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
         await proxy.start();
         sandbox.forward(proxy.openPorts());
         await sandbox.start({ port: proxy.port, token });
+        const { mode, mac, allow, ports } = proxy.state();
+        policy.log({ type: 'start', mode, mac, allow, ports, shares: Object.fromEntries(sandbox.mounts) });
       })();
       ready.catch(() => { ready = null; });
     }
@@ -91,9 +108,7 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
     if (!ui) return;
     const { mode, mac } = proxy.state();
     const extra = sandbox.mounts.size - 1;
-    const parts = ['⬢ sandboxed'];
-    if (mode !== 'ask') parts.push(`net ${mode}`);
-    if (mac !== 'ask') parts.push(`mac ${mac}`);
+    const parts = ['⬢ sandboxed', `net ${mode}`, `mac ${mac}`];
     const ports = proxy.openPorts();
     if (ports.length) parts.push(`localhost ${ports.map(p => ':' + p).join(' ')} → Mac`);
     if (extra > 0) parts.push(`+${extra} shared`);
@@ -172,7 +187,10 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
     if (head === '/' || (tail && want === 'ro')) return full;
     let target;
     try { target = checkShare(real, { ironHome: paths.home }).path; }
-    catch (e) { throw new Error(REFUSED(`${e.message}.`)); }
+    catch (e) {
+      policy.log({ type: 'share', path: real, refused: e.message });
+      throw new Error(REFUSED(`${e.message}. IronHarness never shares such places: there is no prompt or setting that would allow it.`));
+    }
     if (!await askShare(target, want)) throw new Error(REFUSED(`The user has not given ${want === 'rw' ? 'write' : 'read'} access to ${target}.`));
     return full;
   }
@@ -240,7 +258,7 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
     if (!ui) return;
     if (a.kind !== 'upload-budget') return ui.ui.notify(a.message, 'warning');
     inTurn(async () => {
-      const MORE = 'Let it send up to 20 MB';
+      const MORE = 'Let this agent send up to 20 MB there';
       const answer = await ask(clean(a.message), ['Keep it blocked', MORE]);
       if (answer === MORE) proxy.raiseBudget(a.host, 20 * 1024);
     });
@@ -378,7 +396,11 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
   return function ironharness(pi) {
     const wrap = (create, operations, extra = {}) => {
       const base = create(project, { operations, ...extra });
-      pi.registerTool({ ...base, execute: (id, params, signal, onUpdate, ctx) =>
+      // pi previews an edit by reading the file on your Mac, before anyone has been asked about it.
+      // Telling the renderer the arguments are still arriving skips that; the diff shows once it's done.
+      const renderCall = base.name === 'edit' && base.renderCall
+        ? { renderCall: (args, theme, context) => base.renderCall(args, theme, { ...context, argsComplete: false }) } : {};
+      pi.registerTool({ ...base, ...renderCall, execute: (id, params, signal, onUpdate, ctx) =>
         create(ctx?.cwd || project, { operations, ...extra }).execute(id, params, signal, onUpdate, ctx) });
     };
     wrap(piSdk.createReadToolDefinition, readOps);
@@ -405,18 +427,26 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       },
     });
 
+    // What was run and touched, even in sessions pi doesn't save. File contents are left out.
+    pi.on('tool_call', event => {
+      const { command, path: file } = event.input || {};
+      policy.log({ type: 'tool', tool: event.toolName, ...(command !== undefined ? { command: String(command).slice(0, 2000) } : {}), ...(file !== undefined ? { path: String(file) } : {}) });
+    });
+
     // `!command` typed by you runs in the sandbox too, so what you see matches what the agent sees.
     pi.on('user_bash', () => ({ operations: bashOps }));
 
     pi.on('before_agent_start', async event => {
       const ports = proxy.openPorts();
       const opened = ports.length ? `\nOn the user's computer, reachable right now: ${ports.map(p => `localhost:${p}`).join(', ')}\n` : '';
-      return { systemPrompt: event.systemPrompt + '\n' + SANDBOX_NOTES + opened };
+      const { mode, mac } = proxy.state();
+      return { systemPrompt: `${event.systemPrompt}\n${SANDBOX_NOTES}\nRight now:\n- ${NET_NOTE[mode]}\n- ${MAC_NOTE[mac]}\n${opened}` };
     });
 
     pi.on('session_start', async (_event, ctx) => {
       ui = ctx.hasUI ? ctx : null;
-      const unsafe = unsafeProjectFiles(project, repo);
+      // A resumed session can belong to another folder, whose instructions pi reads too.
+      const unsafe = unsafeProjectFiles(project, repo) || (ctx.cwd !== project && fs.existsSync(ctx.cwd) ? unsafeProjectFiles(realPath(ctx.cwd)) : null);
       if (unsafe) { ctx.ui.notify(unsafe, 'error'); console.error(`ironharness: ${unsafe}`); process.exit(1); }
       // Warm the sandbox up without holding the prompt back. `ui` is null again if the session has ended.
       start().then(offerRepo).catch(e => ui?.ui.notify(`Sandbox failed to start: ${e.message}`, 'error'));

@@ -25,7 +25,7 @@ const WATCH_MS = 1000;
 // improvise: a block is a deliberate boundary, and working around one is the real risk.
 const REASONS = {
   'deny-list': 'the user has blocked this host', 'network-off': 'the user has turned the network off',
-  'locked': 'only sites the user chose for this session are allowed', 'mac-off': "the user has not opened that port on their computer",
+  'locked': 'this session is locked to sites the user chose in advance, so no question was shown to them', 'mac-off': "the user has not opened that port on their computer",
   'port': 'only web ports are allowed', 'dns-fail': 'the name does not resolve', 'rebind': 'it resolves to a private address',
   'user-deny': 'the user said no', 'pending-timeout': 'the user has not approved it yet', 'upload-budget': 'it has received more data than the upload limit allows',
   'proxy-auth': 'bad proxy credentials',
@@ -50,8 +50,16 @@ const inList = (list, ip) => {
 };
 export const isPrivateIP = ip => inList(LAN, ip);
 /** Is this address this computer: loopback or one of its own interfaces? */
-export const isMyAddress = ip => inList(LOOPBACK, ip) ||
-  Object.values(os.networkInterfaces()).flat().some(i => i.address.toLowerCase() === ip.toLowerCase().replace(/^::ffff:/, ''));
+export const isMyAddress = ip => {
+  if (inList(LOOPBACK, ip)) return true;
+  // Compared as addresses, not text: one address has many spellings.
+  const mine = new net.BlockList();
+  for (const i of Object.values(os.networkInterfaces()).flat()) {
+    const address = i.address.split('%')[0], family = net.isIP(address);
+    if (family) mine.addAddress(address, family === 4 ? 'ipv4' : 'ipv6');
+  }
+  return inList(mine, ip);
+};
 
 export function normHost(h) {
   h = String(h || '').trim().toLowerCase().replace(/\.$/, '');
@@ -107,6 +115,8 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
   const blocks = [];              // timestamps of recent refusals, for escalation + alerts
   let lastAlert = 0;
   const usage = new Map();        // host -> [{ ts, bytes }] bytes sent *to* the host
+  const raised = new Map();       // host -> KB, limits you raised for this agent
+  const totals = new Map();       // host -> bytes sent in all, for the log
   const overBudget = new Map();   // host -> { host, sent, limit, ts, until }
   const tunnels = new Set();      // { host, port, client, upstream }
   let server = null;
@@ -220,12 +230,13 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
     else if (port) (list === 'allow' ? me.ports : me.blockedPorts).add(port);
     else (list === 'allow' ? me.allow : me.block).add(host);
     if (port && list === 'allow' && me.mac === 'off') me.mac = 'listed';
+    log({ rule: list || 'remove', target, always: always || !list });
     recheck();
     return host || `port ${port} on your Mac`;
   }
 
-  function setMode(next) { me.mode = next; recheck(); }
-  function setMac(next) { me.mac = next; recheck(); }
+  function setMode(next) { me.mode = next; log({ mode: next }); recheck(); }
+  function setMac(next) { me.mac = next; log({ mac: next }); recheck(); }
 
   // Cut connections the rules no longer permit, and release questions that are now moot.
   function recheck() {
@@ -258,10 +269,11 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
   function budgetFor(host) {
     const n = saved();
     const own = Object.entries(n.upload_overrides || {}).find(([k]) => hostMatches(k, host));
-    return { bytes: (own ? own[1] : n.upload_kb ?? 512) * 1024, windowMs: (n.upload_window_min ?? 10) * 60_000 };
+    return { bytes: (raised.get(host) ?? (own ? own[1] : n.upload_kb ?? 512)) * 1024, windowMs: (n.upload_window_min ?? 10) * 60_000 };
   }
   function addUpload(host, bytes) {
     if (isMacName(host)) return; // it hasn't left your computer
+    totals.set(host, (totals.get(host) || 0) + bytes);
     const now = Date.now();
     const { bytes: limit, windowMs } = budgetFor(host);
     if (!limit) return; // 0 = unlimited
@@ -277,10 +289,10 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
       ev.emit('alert', a);
     }
   }
-  /** Let a host receive more data: raise its limit to `kb` and clear the block. */
+  /** Let a host receive more data from this agent: raise its limit to `kb` and clear the block. */
   function raiseBudget(host, kb) {
     host = normHost(host);
-    store.update(p => { (p.network.upload_overrides ||= {})[host] = Math.max(1, Number(kb) || 10240); });
+    raised.set(host, Math.max(1, Number(kb) || 10240));
     overBudget.delete(host); usage.delete(host);
     log({ host, decision: 'budget-raised', kb });
   }
@@ -311,6 +323,7 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
     return (n >= ESCALATE_AT ? `You have now been blocked ${n} times in the last 5 minutes. STOP retrying and do not look for another route. ` : '') +
       `IronHarness blocked the connection to ${host}:${port} (${REASONS[reason] || reason}). This is a deliberate boundary the user set, not a fault to fix. ` +
       `Do not try to get around it (other hosts or mirrors, proxies, tunnels, changing proxy settings or environment). ` +
+      (reason === 'locked' ? `Tell the user no prompt will appear: if they want it, they can type /sandbox allow ${host}. ` : '') +
       `Stop, tell the user what you were trying to reach and why, and let them decide.`;
   }
 
@@ -339,7 +352,8 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
     const upstream = net.connect({ host: d.addr, port });
     upstream.once('connect', () => {
       client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-      if (head?.length) upstream.write(head);
+      // Data sent along with the request itself counts too.
+      if (head?.length) { addUpload(host, head.length); if (!overBudget.has(host)) upstream.write(head); }
       upstream.pipe(client); client.pipe(upstream);
     });
     upstream.once('error', () => { if (!client.destroyed && !client.bytesWritten) deny(client, 502, 'upstream'); else client.destroy(); });
@@ -402,6 +416,8 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
       for (const e of [...pending.values()]) finish(e, 'network-off');
       for (const t of tunnels) { t.client.destroy(); t.upstream.destroy(); }
       tunnels.clear();
+      if (totals.size) log({ sent: Object.fromEntries(totals) });
+      totals.clear();
       if (server) {
         server.closeAllConnections?.();
         await new Promise(r => server.close(() => r()));

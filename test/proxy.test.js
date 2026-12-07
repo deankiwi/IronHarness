@@ -150,3 +150,10 @@ test('wildcards match subdomains only', () => {
   assert.ok(!hostMatches('*.example.com', 'example.com'));
   assert.ok(!hostMatches('*.example.com', 'badexample.com'));
 });
+
+test('your own network address counts as your computer however it is written', () => {
+  const own = Object.values(os.networkInterfaces()).flat().find(i => i.family === 'IPv4' && !i.internal)?.address;
+  if (!own) return;
+  const hex = own.split('.').map(n => Number(n).toString(16).padStart(2, '0')).join('').replace(/^(.{4})/, '$1:');
+  for (const spelling of [own, `::ffff:${own}`, `::ffff:${hex}`, `0:0:0:0:0:ffff:${hex}`]) assert.ok(isMacName(spelling), spelling);
+});

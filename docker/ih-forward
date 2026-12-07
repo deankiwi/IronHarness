@@ -1,17 +1,21 @@
 #!/usr/bin/env node
 // ih-forward <port> [local-port]: make a service on the user's computer reachable at
 // localhost:<local-port> in this sandbox, for programs that don't speak HTTP (databases, redis…).
-// Every connection still goes through IronHarness's proxy, which allows or refuses the port.
+// It first asks for the port (the user may be asked, and this waits for them), then leaves a small
+// forwarder running and returns. Every connection still goes through IronHarness's proxy.
 const net = require('node:net');
-const [port, local = port] = process.argv.slice(2).map(Number);
+const { spawn } = require('node:child_process');
+
+const args = process.argv.slice(2);
+const listenOnly = args[0] === '--listen' && args.shift();
+const [port, local = port] = args.map(Number);
 if (!port) { console.error('usage: ih-forward <port> [local-port]'); process.exit(2); }
 const proxy = new URL(process.env.HTTPS_PROXY);
 const auth = Buffer.from(`${proxy.username}:${proxy.password}`).toString('base64');
-const forward = client => {
-  client.pause();
+
+/** Ask the proxy for the port. Calls back with the socket and what followed, or with the refusal. */
+function connect(done) {
   const up = net.connect(Number(proxy.port), proxy.hostname);
-  const end = () => { client.destroy(); up.destroy(); };
-  client.on('error', end); up.on('error', end); client.on('close', end); up.on('close', end);
   up.write(`CONNECT host.docker.internal:${port} HTTP/1.1\r\nHost: host.docker.internal:${port}\r\nProxy-Authorization: Basic ${auth}\r\n\r\n`);
   let head = Buffer.alloc(0);
   const onHead = d => {
@@ -20,15 +24,53 @@ const forward = client => {
     if (at < 0) return;
     up.off('data', onHead);
     const status = head.subarray(0, head.indexOf('\r\n')).toString();
-    if (!/ 200 /.test(status)) { console.error(`ih-forward: ${status}`); return end(); }
-    client.write(head.subarray(at + 4));
-    up.pipe(client); client.pipe(up); client.resume();
+    done(/ 200 /.test(status) ? null : status, up, head.subarray(at + 4));
   };
   up.on('data', onHead);
-};
-// Both loopback addresses: some programs try ::1 first for "localhost".
-net.createServer(forward).on('error', e => { console.error(`ih-forward: ${e.message}`); process.exit(1); })
-  .listen(local, '127.0.0.1', () => {
-    const ready = () => console.log(`ih-forward: localhost:${local} -> port ${port} on the user's computer`);
-    net.createServer(forward).on('error', ready).listen(local, '::1', ready);
+  return up;
+}
+
+const forward = client => {
+  client.pause();
+  const up = connect((refused, up, rest) => {
+    if (refused) { console.error(`ih-forward: ${refused}`); return end(); }
+    client.write(rest);
+    up.pipe(client); client.pipe(up); client.resume();
   });
+  const end = () => { client.destroy(); up.destroy(); };
+  client.on('error', end); up.on('error', end); client.on('close', end); up.on('close', end);
+};
+
+const here = `localhost:${local} is port ${port} on the user's computer`;
+
+function listen() {
+  // Both loopback addresses: some programs try ::1 first for "localhost".
+  net.createServer(forward).on('error', e => { console.error(`ih-forward: ${e.message}`); process.exit(1); })
+    .listen(local, '127.0.0.1', () => {
+      const ready = () => console.log(`ih-forward: ${here}`);
+      net.createServer(forward).on('error', ready).listen(local, '::1', ready);
+    });
+}
+
+// Start the forwarder in the background and return once it is listening (or already there).
+function background() {
+  const child = spawn(process.execPath, [__filename, '--listen', String(port), ...(local === port ? [] : [String(local)])], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '';
+  const finish = (code, text) => { console[code ? 'error' : 'log'](text); process.exit(code); };
+  child.stdout.once('data', () => finish(0, `ih-forward: ${here}`));
+  child.stderr.on('data', d => { out += d; });
+  child.on('exit', () => /EADDRINUSE/.test(out)
+    ? finish(0, `ih-forward: localhost:${local} is already in use (an opened port is forwarded automatically)`)
+    : finish(1, out.trim()));
+}
+
+if (listenOnly) listen();
+else {
+  const probe = connect((refused, up) => {
+    up.destroy();
+    if (!refused) return background();
+    console.error(/ 502 /.test(refused) ? `ih-forward: the port is allowed, but nothing is listening on port ${port} on the user's computer` : `ih-forward: ${refused}`);
+    process.exit(1);
+  });
+  probe.on('error', e => { console.error(`ih-forward: ${e.message}`); process.exit(1); });
+}

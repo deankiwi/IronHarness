@@ -69,9 +69,16 @@ function gitIdentity() {
 
 /** The part of the enclosing git repository that lies outside `project`, if any. */
 function outerRepo(project) {
+  // Found by looking, not by asking git: a repository's config (which the agent may have written in
+  // an earlier session) can claim any folder as its work tree.
+  let top = project;
+  while (!fs.existsSync(path.join(top, '.git'))) {
+    if (top === path.dirname(top)) return null;
+    top = path.dirname(top);
+  }
+  if (top !== project) return top;
   try {
-    const [top, common] = execFileSync('git', ['-C', project, 'rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir'], { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim().split('\n');
-    if (fs.realpathSync(top) !== project) return fs.realpathSync(top);
+    const common = execFileSync('git', ['-C', project, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
     const dir = fs.realpathSync(common);
     return within(dir, project) ? null : dir;
   } catch { return null; }

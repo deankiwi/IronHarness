@@ -25,7 +25,8 @@ function merge(base, over) {
   return base;
 }
 
-export function createPolicy(paths) {
+/** `who` is added to every log line, so a session can be picked out afterwards. */
+export function createPolicy(paths, who = {}) {
   const ev = new EventEmitter();
   let last = structuredClone(DEFAULTS);
   function load() {
@@ -47,7 +48,7 @@ export function createPolicy(paths) {
       return structuredClone(draft);
     },
     log(event) {
-      try { fs.appendFileSync(paths.log, JSON.stringify({ ts: Date.now(), ...event }) + '\n', { mode: 0o600 }); } catch {}
+      try { fs.appendFileSync(paths.log, JSON.stringify({ ts: Date.now(), ...who, ...event }) + '\n', { mode: 0o600 }); } catch {}
     },
   });
 }

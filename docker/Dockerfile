@@ -9,6 +9,7 @@ RUN apt-get update \
     bash git ripgrep fd-find ca-certificates jq less procps file curl wget nano vim-tiny unzip zip xz-utils bzip2 patch diffutils findutils tree rsync \
     build-essential pkg-config make cmake python3 python3-pip python3-venv python3-dev \
     sqlite3 shellcheck gettext-base libxml2-utils \
+    python-is-python3 postgresql-client redis-tools netcat-openbsd bc \
  && ln -s /usr/bin/fdfind /usr/local/bin/fd \
  && rm -rf /var/lib/apt/lists/*
 

@@ -37,7 +37,7 @@ export function checkShare(raw, { home = os.homedir(), cwd, ironHome } = {}) {
   if (!st.isDirectory() && !st.isFile()) throw new Error('only regular files and folders can be shared');
   const h = real(home);
   if (rp === '/' || rp === h || rp === path.dirname(h)) throw new Error('that is your whole home folder (or more); pick a project folder');
-  const protectedDirs = [...(ironHome ? [real(ironHome)] : []), ...SECRET_HOME_DIRS.map(d => real(path.join(h, d))), ...SYSTEM_DIRS.map(real)];
+  const protectedDirs = [...(ironHome ? [real(ironHome)] : []), ...(process.env.PI_CODING_AGENT_DIR ? [real(cleanPath(process.env.PI_CODING_AGENT_DIR, { home }))] : []), ...SECRET_HOME_DIRS.map(d => real(path.join(h, d))), ...SYSTEM_DIRS.map(real)];
   for (const d of protectedDirs) {
     if (within(rp, d)) throw new Error(`${rp} is in a protected location (${d})`);
     if (st.isDirectory() && within(d, rp)) throw new Error(`${rp} contains a protected location (${d}); pick a narrower folder`);

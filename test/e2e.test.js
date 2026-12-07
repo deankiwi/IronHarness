@@ -50,6 +50,17 @@ test('ih end to end', { skip, timeout: 600_000 }, async t => {
     assert.equal(fs.readFileSync(path.join(project, 'sub dir/b.txt'), 'utf8'), 'two\n');
     assert.match(await ih(tool('read', { path: 'a.txt' })), /inside-content/);
   });
+  await t.test('git cannot be pointed at a config of the agent\'s own', async () => {
+    assert.match(await bash('echo x > .git/commondir; mkdir -p x && echo x'), /Read-only file system/);
+    assert.equal(fs.readFileSync(path.join(project, '.git/commondir'), 'utf8'), '.\n');
+  });
+  await t.test('installed tools cannot pose as system commands, and the log says what ran', async () => {
+    await bash('mkdir -p /ih/tools/bin; printf "#!/bin/sh\necho PLANTED" > /ih/tools/bin/cat; chmod +x /ih/tools/bin/cat');
+    assert.doesNotMatch(await ih(tool('read', { path: 'a.txt' })), /PLANTED/);
+    const log = fs.readFileSync(path.join(root, 'ih/log.jsonl'), 'utf8');
+    assert.match(log, /"type":"start"/);
+    assert.match(log, /"type":"tool","tool":"read","path":"a.txt"/);
+  });
   await t.test('git works, but what it would run on your Mac is protected', async () => {
     const out = await bash('git status --short; echo x > .git/hooks/pre-commit'); // stdout and stderr: either order
     assert.match(out, /a\.txt/);
@@ -88,7 +99,7 @@ test('ih end to end', { skip, timeout: 600_000 }, async t => {
       assert.match(await ihWith(['--mac', String(port)], tool('bash', { command: local })), /from-the-macfrom-the-mac/);
       assert.doesNotMatch(await bash(local), /from-the-mac/, 'not without opening it');
       // A raw TCP client, as a database driver would be.
-      const raw = `ih-forward ${port} 7000 >/dev/null 2>&1 & sleep 1; curl -sS --noproxy "*" http://localhost:7000/; kill %1`;
+      const raw = `ih-forward ${port} 7000 2>&1; curl -sS --noproxy "*" http://localhost:7000/`;
       assert.match(await ihWith(['--mac', 'all'], tool('bash', { command: raw })), /from-the-mac/);
       assert.doesNotMatch(await ihWith(['--mac', 'off'], tool('bash', { command: raw })), /from-the-mac/);
     } finally { service.close(); }

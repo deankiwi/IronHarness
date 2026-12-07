@@ -7,6 +7,8 @@ import { homePaths } from '../src/home.js';
 import { createPolicy } from '../src/policy.js';
 import { checkShare, cleanPath } from '../src/paths.js';
 import { unsafeProjectFiles } from '../src/guard.js';
+import { guards } from '../src/sandbox.js';
+import { execFileSync } from 'node:child_process';
 import { cleanTranscript } from '../src/voice.js';
 
 const tmp = () => fs.realpathSync(fs.mkdtempSync(path.join(os.homedir(), '.ih-test-')));
@@ -58,6 +60,17 @@ test('project files pi would follow out of the project are refused', t => {
   fs.symlinkSync('/etc/hosts', path.join(dir, 'CLAUDE.md'));
   assert.match(unsafeProjectFiles(path.join(dir, 'sub'), dir), /outside the project/, 'folders of a shared repository count');
   fs.rmSync(path.join(dir, 'CLAUDE.md'));
+  // Inside a subfolder project, a link may not reach files that were never shared…
+  fs.writeFileSync(path.join(dir, '.env'), 'x');
+  fs.symlinkSync('../.env', path.join(dir, 'sub/CLAUDE.md'));
+  assert.match(unsafeProjectFiles(path.join(dir, 'sub'), dir), /outside the project/);
+  fs.rmSync(path.join(dir, 'sub/CLAUDE.md'));
+  // …but may name the instructions file above it, which pi reads anyway.
+  fs.writeFileSync(path.join(dir, 'AGENTS.md'), 'x');
+  fs.symlinkSync('../AGENTS.md', path.join(dir, 'sub/CLAUDE.md'));
+  assert.equal(unsafeProjectFiles(path.join(dir, 'sub'), dir), null);
+  fs.symlinkSync(os.tmpdir(), path.join(dir, 'sub/.pi'));
+  assert.match(unsafeProjectFiles(path.join(dir, 'sub'), dir), /outside the project/, 'a linked .pi');
   fs.mkdirSync(path.join(dir, '.pi'));
   fs.writeFileSync(path.join(dir, '.pi/settings.json'), '{"sessionDir":"/tmp/x"}');
   assert.match(unsafeProjectFiles(dir), /sessions/);
@@ -66,4 +79,15 @@ test('project files pi would follow out of the project are refused', t => {
 test('whisper noise markers are removed', () => {
   assert.equal(cleanTranscript(' [BLANK_AUDIO] '), '');
   assert.equal(cleanTranscript('Hello there.\n (silence)'), 'Hello there.');
+});
+
+test('what git on your Mac would run is held read-only', t => {
+  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  execFileSync('git', ['init', '-q', dir]);
+  fs.mkdirSync(path.join(dir, '.husky/_'), { recursive: true });
+  execFileSync('git', ['-C', dir, 'config', 'core.hooksPath', '.husky/_']);
+  const held = guards(dir).filter(([, mode]) => mode === 'ro').map(([p]) => path.relative(dir, p));
+  for (const p of ['.git/commondir', '.git/config', '.git/hooks', '.husky']) assert.ok(held.includes(p), p);
+  assert.equal(fs.readFileSync(path.join(dir, '.git/commondir'), 'utf8'), '.\n');
+  execFileSync('git', ['-C', dir, 'status']);
 });
