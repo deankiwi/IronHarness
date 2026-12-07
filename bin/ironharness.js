@@ -31,6 +31,7 @@ Saved for every agent (running ones pick changes up):
 
   ih auth login      sign in (pi's own sign-in)
   ih doctor          check Node, pi, Docker, settings and voice
+  ih updates         is there a newer pi, or newer tools than the agent has?
   ih build           rebuild the sandbox image (--pull for fresh packages)
   ih voice-setup     download the local speech model for dictation
 
@@ -195,6 +196,32 @@ const commands = {
     const { correct } = policy.get().voice;
     if (correct) console.log(`  dictation correction is on: your words go to ${correct.url || `pi provider ${correct.provider}`} (${correct.model})`);
     process.exitCode = bad ? 1 : 0;
+  },
+  async updates() {
+    const { createLatest, findUpdates, PI_PACKAGE } = await import('../src/updates.js');
+    const paths = homePaths();
+    const root = findPi();
+    const have = root && piVersion(root);
+    const base = path.join(paths.tools, 'projects');
+    // Folders are named <project>-<hash>.
+    const projects = Object.fromEntries((fs.existsSync(base) ? fs.readdirSync(base) : []).map(n => [n.replace(/-[0-9a-f]{10}$/, ''), path.join(base, n)]));
+    console.log('Asking npm and PyPI…');
+    const found = await findUpdates({
+      latest: createLatest({ cacheFile: path.join(paths.home, 'updates.json'), fresh: true }),
+      piVersion: have, projects, imageCreated: await box.imageCreated(),
+    });
+    if (found.failed) console.log('Could not reach every registry, so this may be incomplete.');
+    if (found.pi) {
+      const { warning } = checkVersion(found.pi.latest);
+      console.log(`pi ${found.pi.latest} is out (you have ${found.pi.have}). Update with: npm install -g ${PI_PACKAGE}`);
+      if (warning) console.log('  IronHarness has not been tried with it yet; run `ih doctor` and a quick session after updating.');
+    } else console.log(have ? `pi ${have}: ${found.failed ? 'not checked' : 'up to date'}` : 'pi: not installed');
+    for (const project of new Set(found.tools.map(t => t.project))) {
+      console.log(`\nTools the agent installed for "${project}" (to update, start ih there and ask it to):`);
+      for (const t of found.tools.filter(t => t.project === project)) console.log(`  ${t.name} ${t.have} -> ${t.latest}  (${t.kind})`);
+    }
+    if (!found.tools.length) console.log('Agent-installed npm and Python tools: nothing out of date. (Go and Rust ones are not checked.)');
+    console.log(found.imageDays ? `\nThe sandbox image is ${found.imageDays} days old. Refresh its packages with: ih build --pull` : 'Sandbox image: recent');
   },
   async 'voice-setup'() {
     const paths = homePaths();

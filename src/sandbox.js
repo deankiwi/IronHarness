@@ -45,6 +45,11 @@ export async function imageReady(tag = imageTag()) {
   try { await docker(['image', 'inspect', tag, '--format', '{{.Id}}']); return true; } catch { return false; }
 }
 
+/** When the sandbox image was built, or null. */
+export async function imageCreated(tag = imageTag()) {
+  try { return (await docker(['image', 'inspect', tag, '--format', '{{.Created}}'])).toString().trim(); } catch { return null; }
+}
+
 export function buildImage({ tag = imageTag(), args = [] } = {}) {
   return new Promise((resolve, reject) => {
     const c = spawn(DOCKER, ['build', '--tag', tag, ...args, DIR], { stdio: 'inherit' });

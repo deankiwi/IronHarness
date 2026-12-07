@@ -9,7 +9,8 @@ import { createPolicy, DEFAULT_DENY } from './policy.js';
 import { toolsFor } from './home.js';
 import { SANDBOXED_TOOLS, piDir, switchedOff, modelSwapped } from './pi.js';
 import { create as createProxy, NET_MODES, MAC_MODES } from './proxy.js';
-import { createSandbox } from './sandbox.js';
+import { createSandbox, imageCreated } from './sandbox.js';
+import { createLatest, findUpdates, summary } from './updates.js';
 import { createVoice } from './voice.js';
 import { createDictation, replaceBefore } from './dictation.js';
 import { createCorrector } from './correct.js';
@@ -47,6 +48,7 @@ Your tools (bash, read, write, edit) run inside a Linux container on the user's 
   pip install --user, uv tool install, go install or cargo install (they persist between sessions).
 - If something is refused, do not look for another route. Say what you needed and why, and let the user decide.
 - Do not send the user's files or code anywhere unless they asked for exactly that.
+- Do not open .env or other files of secrets unless the task needs it, and don't print what is in them.
 `;
 
 // Dialog text can come from the agent (its reason, file names it chose). Control characters could
@@ -176,10 +178,14 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       const ALWAYS = 'Yes, always for this project';
       const RW = 'Yes, and let it make changes';
       const NO = 'No';
+      // "No" comes first: an Enter pressed without reading gives nothing away.
       const answer = await ask(`Let the agent ${verb} ${tilde(target)}?${note ? `\n${note}` : ''}`,
-        want === 'rw' ? [YES, ALWAYS, NO] : [YES, ALWAYS, RW, NO]);
+        want === 'rw' ? [NO, YES, ALWAYS] : [NO, YES, ALWAYS, RW]);
       if (!answer || answer === NO) {
-        if (answer === NO) refused.add(`${want}:${target}`);
+        if (answer === NO) {
+          refused.add(`${want}:${target}`);
+          ui.ui.notify(`Not shared. To share it after all: /add-dir ${tilde(target)}${want === 'rw' ? ' rw' : ''}`, 'info');
+        }
         policy.log({ type: 'share', path: target, refused: true });
         return false;
       }
@@ -264,14 +270,17 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       const NO = 'No';
       const what = mac ? `port ${port} on your Mac` : `${clean(host)}${port === 443 || port === 80 ? '' : ':' + port}`;
       try {
-        const answer = await ask(`Let the agent connect to ${what}?`, [YES, ALWAYS, NO], { signal: gone.signal });
+        const answer = await ask(`Let the agent connect to ${what}?`, [NO, YES, ALWAYS], { signal: gone.signal });
         if (gone.signal.aborted) return;
         if (answer === YES) proxy.decide(id, 'session');
         else if (answer === ALWAYS) {
           try { proxy.decide(id, 'allow'); }
           catch (e) { ui?.ui.notify(`Not saved, allowed for this agent only: ${e.message}`, 'warning'); proxy.decide(id, 'session'); }
         }
-        else proxy.decide(id, 'deny', { once: answer !== NO });
+        else {
+          proxy.decide(id, 'deny', { once: answer !== NO });
+          if (answer === NO) ui?.ui.notify(`Blocked for this agent. To be asked again: /sandbox remove ${mac ? port : clean(host)}`, 'info');
+        }
       } finally { proxy.off('resolved', onResolved); }
     });
   });
@@ -415,6 +424,18 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
     return editor;
   }
 
+  // ---------- updates ----------
+
+  // At most once a day it asks npm and PyPI; otherwise it answers from what it remembers.
+  async function tellUpdates() {
+    if (!policy.get().updates || process.env.PI_OFFLINE) return;
+    const line = summary(await findUpdates({
+      latest: createLatest({ cacheFile: path.join(paths.home, 'updates.json') }),
+      piVersion: piSdk.VERSION, projects: { here: toolsFor(paths, project) }, imageCreated: await imageCreated(),
+    }));
+    if (line) ui?.ui.notify(line, 'info');
+  }
+
   // ---------- wiring ----------
 
   return function ironharness(pi) {
@@ -481,6 +502,7 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       const swapped = modelSwapped(ctx.model, args);
       if (swapped) ui ? ctx.ui.notify(swapped, 'warning') : console.error(`ironharness: ${swapped}`);
       if (!ui) return;
+      if (_event.reason === 'startup') tellUpdates().catch(() => {});
       const off = _event.reason === 'startup' ? switchedOff(piDir(), extensions) : [];
       if (off.length) ctx.ui.notify(`Off inside ih: ${off.join(', ')} from your pi setup (they would run outside the sandbox). See README, "Plugins".`, 'info');
       if (correct.enabled()) {

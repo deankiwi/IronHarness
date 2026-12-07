@@ -4,7 +4,8 @@
 //   import { startIh } from './scripts/live.mjs';
 //   const ih = await startIh({ flags: ['--net', 'ask'] });
 //   await ih.say('fetch https://example.com'); await ih.until(/Let the agent connect/);
-//   ih.key('Enter'); await ih.idle(); console.log(ih.screen()); await ih.stop();
+//   ih.key('Down'); ih.key('Enter');   // questions start on "No"; one down is "Yes"
+//   await ih.idle(); console.log(ih.screen()); await ih.stop();
 //
 // Needs tmux, and an OpenRouter key in OPENROUTER_API_KEY or pi's auth.json.
 import { execFileSync } from 'node:child_process';

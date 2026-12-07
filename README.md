@@ -48,6 +48,13 @@ pi itself also contacts pi.dev (version and model lists), GitHub (to fetch `fd`/
 packages in your settings) when it starts. To stop that, set `PI_OFFLINE=1` in your shell
 (`brew install fd ripgrep` first). `/share` and `/bug` upload things when you type them.
 
+## Updates
+
+`ih` says at startup when there is a newer pi, when tools the agent installed in this project are out of date, or
+when the sandbox image is more than 30 days old. `ih updates` shows the details for every project and how to update.
+Nothing is installed for you. To check, package names are sent to registry.npmjs.org and pypi.org, at most once a
+day; set `"updates": false` in `policy.json` (or `PI_OFFLINE=1`) to stop that. Go and Rust tools aren't checked.
+
 ## Use it
 
 ```sh
@@ -91,6 +98,8 @@ act outside the sandbox.
 | connects to a service on your Mac | *Let the agent connect to port 5432 on your Mac?* |
 | sends a lot of data to a site (512 KB per 10 min) | the connection is cut and you're asked whether to allow more |
 | goes for `~/.ssh`, Keychains, browser profiles, `~/.pi`… | refused, no question |
+
+"No" is highlighted first, so pressing Enter without reading gives nothing away.
 
 While a network question is open the agent waits: a command's result is held until you answer, even if the
 program inside gave up, and the agent is told what you decided.

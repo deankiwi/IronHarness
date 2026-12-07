@@ -21,6 +21,8 @@ export const DEFAULTS = {
   limits: { memory: '4g', cpus: 4, pids: 512 },
   // pi extensions to load as well (paths under ~/.pi, or builtin:<name>). They run on your Mac.
   extensions: [],
+  // Say at startup when pi, the sandbox image or installed tools have newer versions.
+  updates: true,
 };
 
 function merge(base, over) {
