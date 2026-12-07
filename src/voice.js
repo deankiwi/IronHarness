@@ -1,9 +1,11 @@
 // Dictation: record from this Mac's microphone with ffmpeg and transcribe locally with whisper.cpp.
-// Nothing leaves the machine, and the sandbox has no way to reach any of this.
+// Neither the sound nor this transcription leaves the machine, and the sandbox has no way to reach any
+// of this. (The optional correction step in correct.js is separate, and off unless you set it up.)
 import { spawn, execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { whisperPrompt } from './vocab.js';
 
 const DEFAULT_MODEL = 'ggml-small.en.bin';
 const RATE = 16000;
@@ -23,7 +25,13 @@ const which = b => [...(process.env.PATH || '').split(path.delimiter), '/opt/hom
 // whisper prints markers such as [BLANK_AUDIO] or (silence) when nothing was said.
 export const cleanTranscript = s => String(s).replace(/\[[\d:. ->]+\]|\[[A-Z_ ]+\]|\((?:[a-z ]+)\)/g, ' ').replace(/\s+/g, ' ').trim();
 
-export function createVoice({ config, modelsDir, ffmpeg = process.env.IRONHARNESS_FFMPEG || 'ffmpeg' }) {
+// A prompt can make whisper invent speech from silence, usually one word over and over.
+export const looped = s => /(?:^|\s)(\S+)(?:\s+\1){3,}(?=\s|$)/i.test(s);
+
+// Digital silence (a muted microphone). Real rooms are louder than this.
+const silent = wav => { for (let i = 44; i + 1 < wav.length; i += 2) if (Math.abs(wav.readInt16LE(i)) > 100) return false; return true; };
+
+export function createVoice({ config, modelsDir, vocabulary, ffmpeg = process.env.IRONHARNESS_FFMPEG || 'ffmpeg' }) {
   let rec = null;
 
   // Only a local whisper.cpp model file counts; older settings may name a cloud model here.
@@ -39,19 +47,27 @@ export function createVoice({ config, modelsDir, ffmpeg = process.env.IRONHARNES
     return null;
   }
 
-  async function transcribe(wav) {
+  // Names to expect, as whisper's initial prompt. It only helps spelling, so failing is not an error.
+  function expected() {
+    if (config().vocabulary === false) return '';
+    try { return whisperPrompt(vocabulary?.() || []); } catch { return ''; }
+  }
+
+  async function transcribe(wav, prompt = '') {
     const c = config();
+    if (!c.command && silent(wav)) return '';
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ih-voice-'));
     const file = path.join(dir, 'speech.wav');
     fs.writeFileSync(file, wav, { mode: 0o600 });
     // A custom command gets the WAV path in place of {wav}; the default runs whisper.cpp.
     const [bin, args] = c.command
       ? ['/bin/sh', ['-c', c.command.includes('{wav}') ? c.command.split('{wav}').join('"$0"') : `${c.command} "$0"`, file]]
-      : [which('whisper-cli'), ['-m', modelFile(c), '-nt', '-np', ...(c.language ? ['-l', c.language] : []), '-f', file]];
+      : [which('whisper-cli'), ['-m', modelFile(c), '-nt', '-np', ...(c.language ? ['-l', c.language] : []), ...(prompt ? ['--prompt', prompt] : []), '-f', file]];
     try {
       const out = await new Promise((res, rej) => execFile(bin, args, { timeout: 120_000, maxBuffer: 4e6 },
         (e, so, se) => e ? rej(new Error(`transcription failed: ${(se || e.message).trim().split('\n').pop()}`)) : res(so)));
-      return cleanTranscript(out);
+      const text = cleanTranscript(out);
+      return prompt && looped(text) ? await transcribe(wav) : text;
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   }
 
@@ -74,7 +90,7 @@ export function createVoice({ config, modelsDir, ffmpeg = process.env.IRONHARNES
     if (why) throw new Error(why);
     if (rec) throw new Error('already recording');
     const proc = spawn(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-f', 'avfoundation', '-i', ':default', '-ac', '1', '-ar', String(RATE), '-f', 's16le', '-'], { stdio: ['pipe', 'pipe', 'pipe'] });
-    const me = rec = { proc, chunks: [], err: '', exited: false, settled: [], done: 0 };
+    const me = rec = { proc, chunks: [], err: '', exited: false, settled: [], done: 0, prompt: expected() };
     proc.stdin.on('error', () => {});
     const heard = new Promise(res => proc.stdout.once('data', res));
     proc.stdout.on('data', c => me.chunks.push(c));
@@ -99,11 +115,11 @@ export function createVoice({ config, modelsDir, ffmpeg = process.env.IRONHARNES
     let audio = pcm(me).subarray(me.done);
     while (rec === me && audio.length > CHUNK_SECONDS * RATE * 2) {
       const cut = pause(audio);
-      me.settled.push(await transcribe(wavFromPcm(audio.subarray(0, cut))));
+      me.settled.push(await transcribe(wavFromPcm(audio.subarray(0, cut)), me.prompt));
       me.done += cut;
       audio = audio.subarray(cut);
     }
-    const tail = audio.length < RATE ? '' : await transcribe(wavFromPcm(audio));
+    const tail = audio.length < RATE ? '' : await transcribe(wavFromPcm(audio), me.prompt);
     return [...me.settled, tail].filter(Boolean).join(' ');
   }
 
@@ -115,7 +131,7 @@ export function createVoice({ config, modelsDir, ffmpeg = process.env.IRONHARNES
     const kill = setTimeout(() => me.proc.kill('SIGKILL'), 3000);
     await me.exit; clearTimeout(kill);
     const all = pcm(me);
-    return all.length < RATE * 2 * 0.4 ? '' : transcribe(wavFromPcm(all));
+    return all.length < RATE * 2 * 0.4 ? '' : transcribe(wavFromPcm(all), me.prompt);
   }
 
   function cancel() {
@@ -125,5 +141,5 @@ export function createVoice({ config, modelsDir, ffmpeg = process.env.IRONHARNES
     return true;
   }
 
-  return { problem, start, partial, stop: finish, cancel, transcribe, get recording() { return !!rec; } };
+  return { problem, start, partial, stop: finish, cancel, transcribe, expected, get recording() { return !!rec; } };
 }
