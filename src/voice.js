@@ -28,6 +28,13 @@ export const cleanTranscript = s => String(s).replace(/\[[\d:. ->]+\]|\[[A-Z_ ]+
 // A prompt can make whisper invent speech from silence, usually one word over and over.
 export const looped = s => /(?:^|\s)(\S+)(?:\s+\1){3,}(?=\s|$)/i.test(s);
 
+// whisper copies the style of its prompt, and after a list it tends to start in lower case. Put the
+// capital back, unless the first word is one of the names.
+export function capitalise(text, prompt) {
+  const first = /^[a-z]+(?=$|[\s,.!?])/.exec(text)?.[0];
+  return !first || prompt.split(/[\s,:]+/).some(w => w.replace(/\.$/, '') === first) ? text : first[0].toUpperCase() + text.slice(1);
+}
+
 // Digital silence (a muted microphone). Real rooms are louder than this.
 const silent = wav => { for (let i = 44; i + 1 < wav.length; i += 2) if (Math.abs(wav.readInt16LE(i)) > 100) return false; return true; };
 
@@ -67,7 +74,8 @@ export function createVoice({ config, modelsDir, vocabulary, ffmpeg = process.en
       const out = await new Promise((res, rej) => execFile(bin, args, { timeout: 120_000, maxBuffer: 4e6 },
         (e, so, se) => e ? rej(new Error(`transcription failed: ${(se || e.message).trim().split('\n').pop()}`)) : res(so)));
       const text = cleanTranscript(out);
-      return prompt && looped(text) ? await transcribe(wav) : text;
+      if (!prompt) return text;
+      return looped(text) || /^glossary\b/i.test(text) ? await transcribe(wav) : capitalise(text, prompt);
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   }
 

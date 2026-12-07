@@ -8,7 +8,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import os from 'node:os';
 import { createDictation, replaceBefore } from '../src/dictation.js';
-import { createVoice, wavFromPcm } from '../src/voice.js';
+import { createVoice, wavFromPcm, capitalise } from '../src/voice.js';
 
 let piSdk, tui;
 try {
@@ -315,13 +315,14 @@ test('the vocabulary prompt is passed to whisper, and a looped answer is retried
   const oldPath = process.env.PATH;
   t.after(() => { process.env.PATH = oldPath; fs.rmSync(dir, { recursive: true, force: true }); });
   // A whisper that loops when prompted with "loop", and otherwise says whether it was prompted.
-  fs.writeFileSync(path.join(dir, 'whisper-cli'), '#!/bin/sh\ncase "$*" in *loop*) echo "Test. Test. Test. Test. Test.";; *--prompt*) echo prompted;; *) echo plain;; esac\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(dir, 'whisper-cli'), '#!/bin/sh\ncase "$*" in *loop*) echo "Test. Test. Test. Test. Test.";; *useAuth*) echo run the prompted;; *) echo plain;; esac\n', { mode: 0o755 });
   process.env.PATH = `${dir}${path.delimiter}${oldPath}`;
   let on = true, terms = ['useAuth'];
   const voice = createVoice({ config: () => ({ model: 'ggml-x.bin', vocabulary: on }), modelsDir: dir, vocabulary: () => terms });
   const loud = wavFromPcm(Buffer.alloc(32000, 0x10)), quiet = wavFromPcm(Buffer.alloc(32000));
   assert.equal(voice.expected(), 'Glossary: useAuth.');
-  assert.equal(await voice.transcribe(loud, voice.expected()), 'prompted');
+  assert.equal(await voice.transcribe(loud, voice.expected()), 'Run the prompted');
+  assert.equal(capitalise('nginx fails', 'Glossary: nginx.'), 'nginx fails');
   assert.equal(await voice.transcribe(loud, 'loop'), 'plain');
   assert.equal(await voice.transcribe(quiet, 'x'), '', 'digital silence is not transcribed');
   on = false;
