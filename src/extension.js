@@ -11,7 +11,9 @@ import { SANDBOXED_TOOLS, piDir, switchedOff, modelSwapped } from './pi.js';
 import { create as createProxy, NET_MODES, MAC_MODES } from './proxy.js';
 import { createSandbox } from './sandbox.js';
 import { createVoice } from './voice.js';
-import { createDictation } from './dictation.js';
+import { createDictation, replaceBefore } from './dictation.js';
+import { createCorrector } from './correct.js';
+import { vocabulary, recentMessages } from './vocab.js';
 import { holdForAnswers } from './hold.js';
 import { checkShare, realPath, within } from './paths.js';
 import { unsafeProjectFiles } from './guard.js';
@@ -77,7 +79,15 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
         (copy ? ` The changed version is in ${clean(copy)}.` : '');
       ui ? ui.ui.notify(text, 'warning') : console.error(`ironharness: ${text}`);
     } });
-  const voice = createVoice({ config: () => policy.get().voice, modelsDir: paths.models });
+  // Names dictation should expect, and the opt-in correction of what it heard (see correct.js).
+  let current = null; // the session's ctx, with or without a terminal
+  const talked = () => recentMessages(current?.sessionManager.getBranch() || []);
+  const terms = () => vocabulary({ project, messages: talked().map(m => m.text) });
+  const voice = createVoice({ config: () => policy.get().voice, modelsDir: paths.models, vocabulary: terms });
+  const correct = createCorrector({
+    config: () => policy.get().voice.correct, pi: () => current?.modelRegistry, log: e => policy.log(e),
+    context: () => ({ vocabulary: terms(), conversation: talked() }),
+  });
 
   // Survives /new, /resume and /reload: one sandbox for as long as pi is open.
   let ui = null;           // the current session's ctx, when there is a terminal to ask in
@@ -389,12 +399,14 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
     const type = data => { piSdk.CustomEditor.prototype.handleInput.call(editor, data); redraw(); };
     dictation?.cancel();
     dictation = editor.talk = createDictation({
-      voice, keys: tui,
+      voice, keys: tui, correct,
       editor: {
         type,
         insert: text => { editor.insertTextAtCursor(text); redraw(); },
         undo: () => { editor.undo(); redraw(); },
         getText: () => editor.getText(),
+        mark: () => JSON.stringify([editor.getText(), editor.getCursor()]),
+        replaceBefore: (old, next) => { const done = replaceBefore(editor, old, next); redraw(); return done; },
         textBeforeCursor: () => { const { line, col } = editor.getCursor(); return editor.getLines()[line].slice(0, col); },
       },
       status: text => ctx.ui.setWidget('ih-voice', text ? [text] : undefined),
@@ -459,6 +471,7 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
 
     pi.on('session_start', async (_event, ctx) => {
       ui = ctx.hasUI ? ctx : null;
+      current = ctx;
       // A resumed session can belong to another folder, whose instructions pi reads too.
       const unsafe = unsafeProjectFiles(project, repo) || (ctx.cwd !== project && fs.existsSync(ctx.cwd) ? unsafeProjectFiles(realPath(ctx.cwd)) : null);
       if (unsafe) { ctx.ui.notify(unsafe, 'error'); console.error(`ironharness: ${unsafe}`); process.exit(1); }
@@ -470,6 +483,10 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       if (!ui) return;
       const off = _event.reason === 'startup' ? switchedOff(piDir(), extensions) : [];
       if (off.length) ctx.ui.notify(`Off inside ih: ${off.join(', ')} from your pi setup (they would run outside the sandbox). See README, "Plugins".`, 'info');
+      if (correct.enabled()) {
+        const talk = policy.get().voice.correct.conversation === false ? '' : ' and recent messages';
+        ui.ui.notify(`Dictation correction is on: what you dictate, names of files here${talk} are sent to ${correct.destination()}. To turn it off, remove voice.correct from ${tilde(paths.policy)}.`, 'warning');
+      }
       ui.ui.setEditorComponent((...args) => promptEditor(ctx, ...args));
       ui.ui.onTerminalInput(data => {
         if (tui.isKeyRelease(data)) return;

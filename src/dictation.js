@@ -13,14 +13,77 @@ const PARTIAL_EVERY_MS = 300;
 const BACKSPACE = '\x7f';
 
 /**
- * editor: { type(data), insert(text), undo(), getText(), textBeforeCursor() }
- * keys:   pi-tui's { matchesKey, isKeyRelease }
+ * Swap `old`, which ends at the cursor, for `next` as a single undo step, so one undo gives `old` back.
+ * pi's editor has no public call for this that keeps the cursor and pasted blocks, so it uses the same
+ * internals the editor's own edits do. Returns false, changing nothing, if they are not there.
  */
-export function createDictation({ voice, editor, keys, status = () => {}, notify = () => {} }) {
+export function replaceBefore(editor, old, next) {
+  const needed = ['pushUndoSnapshot', 'insertTextAtCursorInternal', 'setCursorCol', 'cancelAutocomplete', 'exitHistoryBrowsing'];
+  if (!needed.every(m => typeof editor[m] === 'function') || !editor.state?.lines) return false;
+  const { line, col } = editor.getCursor();
+  const full = editor.getLines()[line];
+  if (!full.slice(0, col).endsWith(old)) return false;
+  editor.cancelAutocomplete();
+  editor.exitHistoryBrowsing();
+  editor.pushUndoSnapshot();
+  editor.lastAction = null;
+  editor.state.lines[line] = full.slice(0, col - old.length) + full.slice(col);
+  editor.setCursorCol(col - old.length);
+  editor.insertTextAtCursorInternal(next);
+  return true;
+}
+
+/**
+ * editor:  { type(data), insert(text), undo(), getText(), textBeforeCursor(), mark(), replaceBefore(old, next) }
+ * keys:    pi-tui's { matchesKey, isKeyRelease }
+ * correct: optional, from createCorrector: { enabled(), destination(), run(text, { signal }) }
+ */
+export function createDictation({ voice, editor, keys, status = () => {}, notify = () => {}, correct = null }) {
   let session = null;                 // the recording in progress, if any
   let last = 0, quick = 0, taps = 0;  // when the last space came, quick gaps in a row, spaces in this run
   let spent = false;                  // this hold is over; ignore its repeats until the key is let go
   let spentTimer = null;
+
+  // The correction step works behind your back and must never get in the way: it only touches the
+  // prompt if nothing at all has happened to it since the words were put there.
+  let span = null;       // { text, mark }: the last dictation, while it is still exactly as heard
+  let asking = null;     // aborts the request under way
+  let noted = false;     // a line about correction is on screen
+  let complained = '';
+
+  function note(text) {
+    noted = !!text;
+    status(text);
+  }
+
+  function drop() {
+    asking?.abort();
+    asking = span = null;
+    if (noted && !session) note();
+    noted = false;
+  }
+
+  function check(text) {
+    if (!text || !correct?.enabled() || !editor.textBeforeCursor().endsWith(text)) return;
+    if (/^\s*[!/]/.test(editor.getText())) return; // a command, not prose
+    const mine = span = { text, mark: editor.mark() };
+    const stop = asking = new AbortController();
+    note(`checking the wording with ${correct.destination()}… (type or send to skip)`);
+    correct.run(text.trim(), { signal: stop.signal }).then(result => {
+      if (asking !== stop) return;
+      asking = null;
+      if (!session) note();
+      if (result.error && result.error !== complained) {
+        complained = result.error; // once, not after every sentence
+        notify(`Dictation correction failed (${result.error}). Your words are as heard.`, 'warning');
+      }
+      if (!result.text || session || editor.mark() !== mine.mark) return;
+      if (!editor.replaceBefore(mine.text, `${result.text} `)) return;
+      span = null;
+      complained = '';
+      note('corrected · undo (ctrl+-) brings back your words as heard');
+    }).catch(() => {});
+  }
 
   const isSpace = data => data === ' ' || keys.matchesKey(data, 'space');
   const forget = () => { last = quick = taps = 0; };
@@ -62,7 +125,10 @@ export function createDictation({ voice, editor, keys, status = () => {}, notify
   function begin(gap, typed) {
     // Take back the spaces the hold typed, and only spaces.
     for (let i = 0; i < typed && editor.textBeforeCursor().endsWith(' '); i++) editor.type(BACKSPACE);
-    const s = session = { gap, heard: 0, shown: null, held: [], ending: false, lost: false };
+    // Speaking again before anything was done with the last words: they get checked together with these.
+    const carry = span && editor.mark() === span.mark ? span.text : '';
+    drop();
+    const s = session = { gap, heard: 0, shown: null, held: [], ending: false, lost: false, carry };
     status('● listening — release space to finish, esc to discard');
     watchRelease(s);
     s.started = voice.start({ onMax: () => finish(s) }).then(
@@ -93,15 +159,19 @@ export function createDictation({ voice, editor, keys, status = () => {}, notify
     clearTimeout(s.quiet); clearTimeout(s.next);
     status('transcribing…');
     if (!await s.started) return;
+    let unchecked = '';
     try {
       const text = await voice.stop();
       if (session !== s) return; // discarded while transcribing
       show(s, text ? `${text} ` : '');
       if (s.lost && text) editor.insert(`${text} `);
+      else if (!s.lost) unchecked = s.carry + (text ? `${text} ` : '');
     } catch (e) {
       notify(`Voice: ${e.message}`, 'error'); // whatever was already shown stays
     }
+    const typedMeanwhile = s.held.length;
     end(s);
+    if (!typedMeanwhile) check(unchecked); // only once the words are in and the keyboard is yours again
   }
 
   function discard() {
@@ -145,6 +215,7 @@ export function createDictation({ voice, editor, keys, status = () => {}, notify
     }
     if (released) return;
     forget();
+    drop(); // you typed, moved, undid or sent: the prompt is yours
     spent = false;
     if (!session) return editor.type(data);
     if (keys.matchesKey(data, 'escape')) return discard();
@@ -157,7 +228,7 @@ export function createDictation({ voice, editor, keys, status = () => {}, notify
 
   return {
     input,
-    cancel() { discard(); clearTimeout(spentTimer); spent = false; },
+    cancel() { discard(); drop(); clearTimeout(spentTimer); spent = false; },
     get active() { return !!session; },
   };
 }

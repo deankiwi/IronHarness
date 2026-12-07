@@ -15,7 +15,9 @@ export const DEFAULTS = {
              upload_kb: 512, upload_window_min: 10, upload_overrides: {} },
   // Folders and files you chose to "always allow", per project: { "<project dir>": [{ path, mode }] }
   shares: {},
-  voice: { model: 'ggml-small.en.bin', language: null, command: null },
+  // vocabulary: tell whisper this project's file names and recent names (this stays on the Mac).
+  // correct:    null, or a model that fixes mishearings. It receives what you dictate: see README.
+  voice: { model: 'ggml-small.en.bin', language: null, command: null, vocabulary: true, correct: null },
   limits: { memory: '4g', cpus: 4, pids: 512 },
   // pi extensions to load as well (paths under ~/.pi, or builtin:<name>). They run on your Mac.
   extensions: [],

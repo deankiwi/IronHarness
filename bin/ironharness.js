@@ -192,6 +192,8 @@ const commands = {
     const why = createVoice({ config: () => policy.get().voice, modelsDir: paths.models }).problem();
     // Dictation is optional, so it doesn't fail the check.
     console.log(`${why ? '-' : '✓'} dictation, optional (hold space)${why ? `  — ${why}` : ''}`);
+    const { correct } = policy.get().voice;
+    if (correct) console.log(`  dictation correction is on: your words go to ${correct.url || `pi provider ${correct.provider}`} (${correct.model})`);
     process.exitCode = bad ? 1 : 0;
   },
   async 'voice-setup'() {
