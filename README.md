@@ -104,7 +104,54 @@ In the session:
 - `!command` runs in the sandbox too.
 - **Hold space** to dictate: words appear in your prompt as you speak, let go to finish, then edit or send. Esc
   discards. A tapped space types as usual. Needs keyboard auto-repeat to be on and not set very slow. Local
-  whisper.cpp, nothing leaves the Mac. Needs `brew install ffmpeg whisper-cpp` and `ih voice-setup`.
+  whisper.cpp: nothing leaves the Mac unless you turn on [correction](#dictation). Needs
+  `brew install ffmpeg whisper-cpp` and `ih voice-setup`.
+
+`ih doctor` checks the setup.
+
+## Dictation
+
+Words appear as you speak, and the whole recording is transcribed again when you let go. So that technical names
+come out right, whisper is told to expect the project's name, file and folder names, and names from the last few
+messages. This stays on your Mac. File contents are never read for it, dot-files and anything shaped like a key or
+password are left out, and `"vocabulary": false` under `voice` turns it off. (The words are on whisper's command
+line while it runs, so other programs on your Mac could see them.)
+
+**Correction (off by default).** A language model can take a second look and fix misheard words and your own slips
+("port 3000, no sorry, 5000"). Add `correct` under `voice` in `~/.ironharness/policy.json`. A server on your own
+hardware (any OpenAI-compatible one):
+
+```json
+"voice": { "correct": { "url": "http://127.0.0.1:8080/v1", "model": "your-model" } }
+```
+
+Or a provider pi already knows, with pi's login:
+
+```json
+"voice": { "correct": { "provider": "openrouter", "model": "upstage/solar-mini-4-5",
+                        "extra_body": { "reasoning": { "effort": "none" } } } }
+```
+
+**This sends data to that address**, for each thing you dictate: the transcript; file and folder names from the
+project and names from the conversation; and the text of your and the agent's last few messages (up to six, 500
+characters each; no tool output). Recognised secrets are removed from the names and messages, but that is pattern
+matching and can miss things, and what you say is sent as it is. With a remote model this all leaves your Mac,
+whatever `--net` says. `ih` says where it goes when it starts. `"conversation": false` leaves the messages out.
+
+| Setting | |
+|---|---|
+| `url` + `model` | the endpoint; `/chat/completions` is added to the URL |
+| `provider` + `model` | instead of `url`: use pi's provider (its `models.json` and login) |
+| `key_env` or `key_file` | with `url`: the environment variable or file holding the API key |
+| `timeout_ms` | how long to wait (default 5000) |
+| `conversation` | `false`: don't send recent messages |
+| `extra_body` | more fields for the request, such as turning a model's reasoning off |
+
+Your words appear at once, exactly as without correction. The correction replaces them a moment later only if you
+haven't typed, moved the cursor or sent in the meantime, and one undo (ctrl+-) gives back what was heard. If you
+speak again first, both are checked together. An answer is thrown away if it is slow, adds or drops words, changes
+a number or a "not", or sounds unlike what was heard. Those checks are rough: they can refuse a good fix, and a
+wrong word that sounds like the right one gets through, so read before you send.
 
 ## Network
 
@@ -166,7 +213,7 @@ Docker:    sandbox ── internal network ── gate
 - Tools it installs (`npm -g`, `pip --user`, `uv tool`, `go`/`cargo install`) persist per project in
   `~/.ironharness/tools/projects/`.
 - The only tools are `read`, `write`, `edit`, `bash` and `request_access`. Anything else is refused.
-- Settings: `~/.ironharness/policy.json` (allowed and blocked sites, shares, upload limit, voice model, limits).
+- Settings: `~/.ironharness/policy.json` (allowed and blocked sites, shares, upload limit, dictation, limits).
 - Log: `~/.ironharness/log.jsonl`. One line per event, tagged with the agent and project: what each session started
   with, every command and file the agent used (not file contents), connections and your answers, shares, refusals
   and how much was sent to each site. Commands can contain secrets, so treat the log as private. It sits on your
