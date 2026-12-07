@@ -10,6 +10,7 @@ import { create as createProxy, NET_MODES, MAC_MODES } from './proxy.js';
 import { createSandbox } from './sandbox.js';
 import { createVoice } from './voice.js';
 import { createDictation } from './dictation.js';
+import { holdForAnswers } from './hold.js';
 import { checkShare, realPath, within } from './paths.js';
 import { unsafeProjectFiles } from './guard.js';
 
@@ -31,7 +32,9 @@ Your tools (bash, read, write, edit) run inside a Linux container on the user's 
 - Nothing else on the Mac is visible. To see another file or folder, call read on it (the user is asked)
   or request_access before using it from bash.
 - Network access goes through a proxy the user controls. Depending on their settings a new site is refused,
-  allowed, or asked about (the command pauses until they answer).
+  allowed, or asked about. Your command's result is then held until they
+  answer, and an [IronHarness] line says what they decided. (ih-forward accepts connections before that, so a
+  successful local connect does not mean the port was allowed.)
 - localhost is this container, plus any ports on the user's computer listed below, which you use at
   localhost:<port> as normal. For a port that isn't listed, use host.docker.internal:<port> (HTTP) or run
   "ih-forward <port> &" first; the user may be asked.
@@ -206,7 +209,7 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       await start();
       // A resumed session can come from another folder; it gets the same checks as any other path.
       if (!sandbox.modeOf(cwd)) cwd = await access(cwd, 'rw');
-      return sandbox.shell(command, cwd, { onData, signal, timeout });
+      return holdForAnswers(proxy, () => sandbox.shell(command, cwd, { onData, signal, timeout }), { signal, onData });
     },
   };
 

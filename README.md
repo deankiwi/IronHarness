@@ -27,6 +27,9 @@ ih                 # that's it (first run builds the sandbox image)
 | sends a lot of data to a site (512 KB per 10 min) | the connection is cut and you're asked whether to allow more |
 | goes for `~/.ssh`, Keychains, browser profiles, `~/.pi`… | refused, no question |
 
+While a network question is open the agent waits: a command's result is held until you answer, even if the
+program inside gave up, and the agent is told what you decided.
+
 Refusals tell the agent the block is deliberate and not to work around it.
 
 In the session:
