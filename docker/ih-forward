@@ -1,0 +1,29 @@
+#!/usr/bin/env node
+// ih-forward <port> [local-port]: make a service on the user's computer reachable at
+// localhost:<local-port> in this sandbox, for programs that don't speak HTTP (databases, redis…).
+// Every connection still goes through IronHarness's proxy, which allows or refuses the port.
+const net = require('node:net');
+const [port, local = port] = process.argv.slice(2).map(Number);
+if (!port) { console.error('usage: ih-forward <port> [local-port]'); process.exit(2); }
+const proxy = new URL(process.env.HTTPS_PROXY);
+const auth = Buffer.from(`${proxy.username}:${proxy.password}`).toString('base64');
+net.createServer(client => {
+  client.pause();
+  const up = net.connect(Number(proxy.port), proxy.hostname);
+  const end = () => { client.destroy(); up.destroy(); };
+  client.on('error', end); up.on('error', end); client.on('close', end); up.on('close', end);
+  up.write(`CONNECT host.docker.internal:${port} HTTP/1.1\r\nHost: host.docker.internal:${port}\r\nProxy-Authorization: Basic ${auth}\r\n\r\n`);
+  let head = Buffer.alloc(0);
+  const onHead = d => {
+    head = Buffer.concat([head, d]);
+    const at = head.indexOf('\r\n\r\n');
+    if (at < 0) return;
+    up.off('data', onHead);
+    const status = head.subarray(0, head.indexOf('\r\n')).toString();
+    if (!/ 200 /.test(status)) { console.error(`ih-forward: ${status}`); return end(); }
+    client.write(head.subarray(at + 4));
+    up.pipe(client); client.pipe(up); client.resume();
+  };
+  up.on('data', onHead);
+}).listen(local, '127.0.0.1', () => console.log(`ih-forward: localhost:${local} -> port ${port} on the user's computer`))
+  .on('error', e => { console.error(`ih-forward: ${e.message}`); process.exit(1); });

@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { homePaths } from '../src/home.js';
 import { checkShare, within } from '../src/paths.js';
+import { NET_MODES } from '../src/proxy.js';
 import { unsafeProjectFiles } from '../src/guard.js';
 import * as box from '../src/sandbox.js';
 
@@ -17,11 +18,20 @@ const HELP = `ih — pi, with its tools in a sandbox you control.
   ih -c | -r         continue the last session | pick an earlier one (any pi flag works)
   ih -p "question"   one-off, non-interactive (anything that would need asking is refused)
 
+Network, for this agent only:
+  --net off|locked|ask|open    internet: none | only --allow sites | ask about new ones (default) | anything
+  --mac off|ask|all|5432,3000  services on this Mac (default: ask about each port)
+  --allow github.com,pypi.org  sites this agent may use without asking
+
+Saved for every agent (running ones pick changes up):
+  ih sites                     show them
+  ih allow|block|remove <site or mac:PORT>
+
   ih doctor          check Docker, pi and voice
   ih build           rebuild the sandbox image (--pull for fresh packages)
   ih voice-setup     download the local speech model for dictation
 
-Inside:  ctrl+n dictate · /sandbox network and sharing · /add-dir <path> [rw]`;
+Inside:  ctrl+n dictate · /sandbox this agent's network and sharing · /add-dir <path> [rw]`;
 
 const die = msg => { console.error(`ih: ${msg}`); process.exit(1); };
 const MODEL_URL = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/';
@@ -72,7 +82,31 @@ async function needDocker() {
   if (!a.ok) die(a.reason);
 }
 
+/** Take IronHarness's own flags out of what goes to pi. */
+function networkFlags(args) {
+  const take = name => {
+    const values = [];
+    for (let i = 0; i < args.length;) {
+      if (args[i] === name) { if (args[i + 1] === undefined) die(`${name} needs a value`); values.push(args[i + 1]); args.splice(i, 2); }
+      else if (args[i].startsWith(name + '=')) { values.push(args[i].slice(name.length + 1)); args.splice(i, 1); }
+      else i++;
+    }
+    return values;
+  };
+  const net = take('--net').pop(), mac = take('--mac').pop();
+  const allow = take('--allow').flatMap(v => v.split(',')).filter(Boolean);
+  const out = { allow };
+  if (net !== undefined) { if (!NET_MODES.includes(net)) die(`--net must be one of: ${NET_MODES.join(', ')}`); out.mode = net; }
+  if (mac !== undefined) {
+    if (/^\d+(,\d+)*$/.test(mac)) { out.ports = mac.split(',').map(Number); if (net === 'locked') out.mac = 'listed'; }
+    else if (['off', 'ask', 'all'].includes(mac)) out.mac = mac;
+    else die('--mac must be off, ask, all or a list of ports like 5432,3000');
+  }
+  return out;
+}
+
 async function run(args) {
+  const network = networkFlags(args);
   if (args[0] && !args[0].startsWith('-') && fs.existsSync(args[0]) && fs.statSync(args[0]).isDirectory()) process.chdir(args.shift());
   const paths = homePaths();
   let project;
@@ -88,7 +122,7 @@ async function run(args) {
   }
   const { piSdk, setupCli, tui } = await loadPi();
   const { createExtension, TOOLS } = await import('../src/extension.js');
-  const factory = createExtension({ piSdk, tui, paths, project, repo, env: gitIdentity() });
+  const factory = createExtension({ piSdk, tui, paths, project, repo, network, env: gitIdentity() });
   setupCli();
   // Only IronHarness's sandboxed tools exist: no other extensions (MCP, codemode, …), no project
   // .pi config, no skills (their files live outside the sandbox).
@@ -96,8 +130,26 @@ async function run(args) {
     { extensionFactories: [{ name: 'ironharness', hidden: true, factory }] });
 }
 
+async function editSaved(list, [target]) {
+  if (!target) die(`usage: ih ${list || 'remove'} <site or mac:PORT>`);
+  const { createPolicy } = await import('../src/policy.js');
+  const { saveRule } = await import('../src/proxy.js');
+  saveRule(createPolicy(homePaths()), target, list);
+  console.log(`${target}: ${list ? `${list}ed` : 'removed'} (saved for every agent)`);
+}
+
 const commands = {
   async help() { console.log(HELP); },
+  async allow(args) { await editSaved('allow', args); },
+  async block(args) { await editSaved('block', args); },
+  async remove(args) { await editSaved(null, args); },
+  async sites() {
+    const { createPolicy, DEFAULT_DENY } = await import('../src/policy.js');
+    const n = createPolicy(homePaths()).get().network;
+    console.log(`new agents:  internet ${n.mode}, your Mac ${n.mac}`);
+    console.log(`allowed:     ${[...n.allow, ...n.mac_ports.map(p => `mac:${p}`)].join(', ') || '(nothing yet)'}`);
+    console.log(`blocked:     ${n.deny.filter(h => !DEFAULT_DENY.includes(h)).join(', ') || '(none of your own)'}  + ${n.deny.filter(h => DEFAULT_DENY.includes(h)).length} paste and file-drop sites`);
+  },
   async build(args) {
     await needDocker();
     await box.buildImage({ args: args.includes('--pull') ? ['--pull', '--no-cache'] : [] });

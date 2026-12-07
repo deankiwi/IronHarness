@@ -5,8 +5,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createPolicy } from './policy.js';
-import { create as createProxy, normHost } from './proxy.js';
+import { createPolicy, DEFAULT_DENY } from './policy.js';
+import { create as createProxy, NET_MODES, MAC_MODES } from './proxy.js';
 import { createSandbox } from './sandbox.js';
 import { createVoice } from './voice.js';
 import { checkShare, realPath, within } from './paths.js';
@@ -29,8 +29,10 @@ Your tools (bash, read, write, edit) run inside a Linux container on the user's 
 - Sharing something new restarts the container: background processes stop and /tmp is emptied.
 - Nothing else on the Mac is visible. To see another file or folder, call read on it (the user is asked)
   or request_access before using it from bash.
-- Network access goes through a proxy; the user is asked about each new site. A command that reaches a new
-  site pauses until they answer.
+- Network access goes through a proxy the user controls. Depending on their settings a new site is refused,
+  allowed, or asked about (the command pauses until they answer).
+- localhost is the container itself. A service on the user's computer is at host.docker.internal:<port>
+  (HTTP). For other protocols run "ih-forward <port> &" and connect to localhost:<port>.
 - git hooks and .git/config are read-only (so e.g. "git remote add" and "git push -u" fail). There is no apt or sudo; install tools with npm install -g,
   pip install --user, uv tool install, go install or cargo install (they persist between sessions).
 - If something is refused, do not look for another route. Say what you needed and why, and let the user decide.
@@ -44,10 +46,10 @@ const tilde = p => { const h = os.homedir(); return clean(within(p, h) ? '~' + p
 // A question can appear while you're typing; ignore Enter for a moment so it isn't answered by accident.
 const SETTLE_MS = 700;
 
-export function createExtension({ piSdk, tui, paths, project, repo = null, env = {} }) {
+export function createExtension({ piSdk, tui, paths, project, repo = null, env = {}, network = {} }) {
   const policy = createPolicy(paths);
   const token = crypto.randomBytes(24).toString('hex');
-  const proxy = createProxy({ store: policy, auth: token });
+  const proxy = createProxy({ store: policy, auth: token, settings: network });
   const sandbox = createSandbox({ toolsDir: paths.tools, limits: policy.get().limits, env });
   const voice = createVoice({ config: () => policy.get().voice, modelsDir: paths.models });
 
@@ -81,11 +83,14 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
 
   function footer() {
     if (!ui) return;
+    const { mode, mac } = proxy.state();
     const extra = sandbox.mounts.size - 1;
     const parts = ['⬢ sandboxed'];
-    if (!policy.get().network.enabled) parts.push('network off');
+    if (mode !== 'ask') parts.push(`net ${mode}`);
+    if (mac !== 'ask') parts.push(`mac ${mac}`);
     if (extra > 0) parts.push(`+${extra} shared`);
-    ui.ui.setStatus('ironharness', ui.ui.theme.fg('dim', parts.join(' · ')));
+    const wideOpen = mode === 'open' || mac === 'all';
+    ui.ui.setStatus('ironharness', ui.ui.theme.fg(wideOpen ? 'warning' : 'dim', parts.join(' · ')));
   }
 
   // ---------- files ----------
@@ -202,18 +207,19 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
 
   // ---------- network ----------
 
-  proxy.on('pending', ({ id, host, port }) => {
+  proxy.on('pending', ({ id, host, port, mac }) => {
     inTurn(async () => {
       if (!proxy.listPending().some(p => p.id === id)) return;
       if (!ui) return proxy.decide(id, 'deny', { once: true });
       const gone = new AbortController();
       const onResolved = r => { if (r.id === id) gone.abort(); };
       proxy.on('resolved', onResolved);
-      const YES = 'Yes, for this session';
-      const ALWAYS = "Yes, and don't ask again";
+      const YES = 'Yes, this agent until you quit';
+      const ALWAYS = 'Yes, every agent from now on';
       const NO = 'No';
+      const what = mac ? `port ${port} on your Mac` : `${clean(host)}${port === 443 || port === 80 ? '' : ':' + port}`;
       try {
-        const answer = await ask(`Let the agent connect to ${clean(host)}${port === 443 || port === 80 ? '' : ':' + port}?`, [YES, ALWAYS, NO], { signal: gone.signal });
+        const answer = await ask(`Let the agent connect to ${what}?`, [YES, ALWAYS, NO], { signal: gone.signal });
         if (gone.signal.aborted) return;
         if (answer === YES) proxy.decide(id, 'session');
         else if (answer === ALWAYS) proxy.decide(id, 'allow');
@@ -234,21 +240,43 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
 
   // ---------- /sandbox ----------
 
-  function setNetwork(on) {
-    policy.update(p => { p.network.enabled = on; });
+  const MODE_HELP = {
+    off: 'no internet', locked: 'only sites allowed for this agent, never asks',
+    ask: 'saved sites pass, anything new asks', open: 'any website',
+  };
+  const MAC_HELP = { off: 'nothing on your Mac', listed: 'only chosen ports', ask: 'asks for each port', all: 'every port on your Mac' };
+  const USAGE = 'Usage: /sandbox [net off|locked|ask|open] [mac off|ask|all|<port>] [allow|block <site> [always]] [remove <site|port>]';
+
+  function setMode(mode) {
+    proxy.setMode(mode);
     footer();
-    ui?.ui.notify(`Network ${on ? 'on' : 'off'} for the sandbox`, 'info');
+    ui?.ui.notify(`Internet for this agent: ${mode} (${MODE_HELP[mode]})`, 'info');
+  }
+  function setMac(mac) {
+    proxy.setMac(mac);
+    footer();
+    ui?.ui.notify(`Your Mac, for this agent: ${mac} (${MAC_HELP[mac]})`, 'info');
+  }
+  // A bare number means a port on this Mac.
+  const asTarget = t => /^\d+$/.test(t) ? `mac:${t}` : t.replace(/^(mac|localhost|host\.docker\.internal):(?=\d+$)/, 'mac:');
+  function setRule(raw, list, always = false) {
+    const what = proxy.set(asTarget(raw), list, { always });
+    footer();
+    const scope = always ? 'every agent' : 'this agent';
+    ui?.ui.notify(list ? `${what}: ${list === 'allow' ? 'allowed' : 'blocked'} for ${scope}` : `${what}: removed (saved list too, so for every agent)`, 'info');
   }
 
-  function setHost(host, list) {
-    host = normHost(host.replace(/^[a-z]+:\/\//i, '').split('/')[0]);
-    policy.update(p => {
-      p.network.allow = p.network.allow.filter(h => h !== host);
-      p.network.deny = p.network.deny.filter(h => h !== host);
-      if (list) p.network[list].push(host);
-    });
-    proxy.forget(host);
-    ui?.ui.notify(`${host}: ${list === 'allow' ? 'always allowed' : list === 'deny' ? 'blocked' : 'will ask again'}`, 'info');
+  /** Returns false if it didn't understand. */
+  function networkCommand([verb, arg, extra]) {
+    const always = extra === 'always';
+    if (verb === 'net' && NET_MODES.includes(arg)) setMode(arg);
+    else if (verb === 'net' && arg === 'on') setMode('ask');
+    else if (verb === 'mac' && MAC_MODES.includes(arg)) setMac(arg);
+    else if (verb === 'mac' && /^\d+$/.test(arg || '')) setRule(arg, 'allow', always);
+    else if ((verb === 'allow' || verb === 'block') && arg) setRule(arg, verb, always);
+    else if (verb === 'remove' && arg) setRule(arg, null);
+    else return false;
+    return true;
   }
 
   function shareCommand(raw, ctx) {
@@ -265,8 +293,24 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
 
   async function menu(ctx) {
     for (;;) {
-      const n = policy.get().network;
-      const items = [[`Network is ${n.enabled ? 'on — turn it off' : 'OFF — turn it on'}`, () => setNetwork(!n.enabled)]];
+      const me = proxy.state();
+      const saved = policy.get().network;
+      const pick = async (title, modes, help) => (await ctx.ui.select(title, modes.map(m => `${m} — ${help[m]}`)))?.split(' ')[0];
+      const items = [
+        [`Internet: ${me.mode} (${MODE_HELP[me.mode]}) — change`, async () => { const m = await pick('Internet, for this agent', NET_MODES, MODE_HELP); if (m) setMode(m); }],
+        [`Your Mac: ${me.mac} (${MAC_HELP[me.mac]}) — change`, async () => { const m = await pick('Services on your Mac, for this agent', MAC_MODES, MAC_HELP); if (m) setMac(m); }],
+        ['Allow a site or port…', async () => {
+          const raw = (await ctx.ui.input('Site, or a port number on your Mac (add " always" for every agent)', 'github.com'))?.trim();
+          if (raw) { const [t, extra] = raw.split(/\s+/); setRule(t, 'allow', extra === 'always'); }
+        }],
+      ];
+      const rule = (label, target) => items.push([`${label} — remove`, () => setRule(target, null)]);
+      for (const h of me.allow) rule(`Allowed (this agent): ${h}`, h);
+      for (const n of me.ports) rule(`Allowed (this agent): Mac port ${n}`, `mac:${n}`);
+      for (const h of me.block) rule(`Blocked (this agent): ${h}`, h);
+      for (const h of saved.allow) rule(`Allowed (saved): ${h}`, h);
+      for (const n of saved.mac_ports) rule(`Allowed (saved): Mac port ${n}`, `mac:${n}`);
+      for (const h of saved.deny.filter(h => !DEFAULT_DENY.includes(h))) rule(`Blocked (saved): ${h}`, h);
       for (const [p, mode] of sandbox.mounts) {
         if (p !== project) items.push([`Shared: ${tilde(p)} (${mode === 'rw' ? 'read/write' : 'read'}) — stop sharing`, () => { removeShare(p); }]);
       }
@@ -274,8 +318,6 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
         const raw = await ctx.ui.input('Path to share (add " rw" to allow changes)', '~/Documents/notes');
         if (raw) shareCommand(raw, ctx);
       }]);
-      for (const h of n.allow) items.push([`Site allowed: ${h} — remove`, () => setHost(h, null)]);
-      for (const h of proxy.sessionHosts()) items.push([`Site allowed this session: ${h} — remove`, () => setHost(h, null)]);
       items.push(['Done', null]);
       const picked = await ctx.ui.select(`Sandbox: ${tilde(project)} is read/write`, items.map(i => i[0]));
       const action = items.find(i => i[0] === picked)?.[1];
@@ -391,14 +433,11 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
     });
 
     pi.registerCommand('sandbox', {
-      description: 'What the agent can reach: network, sites, shared folders (also: /sandbox net off, /sandbox allow|block <site>)',
+      description: 'What this agent can reach: internet, your Mac, sites, shared folders',
       handler: async (args, ctx) => {
-        const [verb, arg] = args.trim().split(/\s+/);
-        if (!verb) return menu(ctx);
-        if (verb === 'net' && (arg === 'on' || arg === 'off')) return setNetwork(arg === 'on');
-        if (verb === 'allow' && arg) return setHost(arg, 'allow');
-        if (verb === 'block' && arg) return setHost(arg, 'deny');
-        ctx.ui.notify('Usage: /sandbox [net on|off | allow <site> | block <site>]', 'warning');
+        const words = args.trim().split(/\s+/).filter(Boolean);
+        if (!words.length) return menu(ctx);
+        if (!networkCommand(words)) ctx.ui.notify(USAGE, 'warning');
       },
     });
     pi.registerCommand('add-dir', { description: 'Give the sandbox another file or folder: /add-dir <path> [rw]', handler: async (args, ctx) => shareCommand(args, ctx) });

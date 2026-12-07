@@ -22,7 +22,8 @@ ih                 # that's it (first run builds the sandbox image)
 |---|---|
 | reads or changes the project folder | nothing, it just works |
 | reads a file you dragged in from elsewhere | *Let the agent read ~/Downloads/x.pdf?* Yes / always for this project / let it change it / No |
-| connects to a new site | *Let the agent connect to registry.npmjs.org?* Yes / don't ask again / No |
+| connects to a new site | *Let the agent connect to registry.npmjs.org?* This agent / every agent / No |
+| connects to a service on your Mac | *Let the agent connect to port 5432 on your Mac?* |
 | sends a lot of data to a site (512 KB per 10 min) | the connection is cut and you're asked whether to allow more |
 | goes for `~/.ssh`, Keychains, browser profiles, `~/.pi`… | refused, no question |
 
@@ -30,18 +31,53 @@ Refusals tell the agent the block is deliberate and not to work around it.
 
 In the session:
 
-- `/sandbox`: menu for the network switch, allowed sites and shared folders. Shortcuts: `/sandbox net off`, `/sandbox allow github.com`, `/sandbox block x.com`.
+- `/sandbox`: menu for this agent's network and shared folders.
 - `/add-dir <path> [rw]`: share something before it asks.
 - `!command` runs in the sandbox too.
 - **ctrl+n** dictates: words appear as you speak, ctrl+n again puts the text in your prompt, esc discards. Local
   whisper.cpp, nothing leaves the Mac. Needs `brew install ffmpeg whisper-cpp` and `ih voice-setup`.
 
-Run `ih` in as many terminals as you like; each has its own sandbox. `ih doctor` checks the setup.
+`ih doctor` checks the setup.
+
+## Network
+
+Each agent has its own two settings, so a tight one and a wide-open one can run side by side.
+
+| Internet (`--net`) | | Your Mac (`--mac`) | |
+|---|---|---|---|
+| `off` | nothing | `off` | nothing |
+| `locked` | only this agent's sites, never asks | `5432,3000` | those ports |
+| `ask` (default) | saved sites pass, new ones ask | `ask` (default) | asks per port |
+| `open` | any website, any port | `all` | every port |
+
+```sh
+ih --net locked --allow github.com,pypi.org     # tight
+ih --net open --mac all                          # wide open, in another terminal
+```
+
+A `locked` agent ignores your saved sites and ports, and its Mac access is off unless you pass `--mac`.
+
+| Change | This agent (inside `ih`) | Every agent (any terminal) |
+|---|---|---|
+| allow a site | `/sandbox allow github.com` (add `always` to save) | `ih allow github.com` |
+| block a site | `/sandbox block github.com` | `ih block github.com` |
+| take it back | `/sandbox remove github.com` (also unsaves it) | `ih remove github.com` |
+| open a Mac port | `/sandbox mac 5432` | `ih allow mac:5432` |
+| change mode | `/sandbox net locked`, `/sandbox mac off` | `network.mode` / `mac` in the policy file |
+
+Removing or blocking also cuts connections that are already open. `*.example.com` matches subdomains only.
+
+Inside the sandbox `localhost` is the sandbox itself. Your Mac is `host.docker.internal:<port>`; for databases and
+other non-HTTP services the agent runs `ih-forward <port>` first.
+
+Agents don't affect each other's rules, but two things are shared: saved lists (`always` / `ih allow`) and installed
+tools in `~/.ironharness/tools`, so don't let a wide-open agent install things you wouldn't want a tight one to run.
+Two agents in the same folder also edit the same files.
 
 ## How it works
 
 ```
-your Mac:  pi (login, model, sessions) ── proxy (asks you) ── internet
+your Mac:  pi (login, model, sessions) ── proxy (your rules) ── internet
                  │ tools                    ▲
 Docker:    sandbox ── internal network ── gate
 ```

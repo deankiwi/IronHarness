@@ -1,6 +1,6 @@
 // The Docker sandbox for one session.
 //
-//   sandbox --(ih-net, internal: no route out)--> gate --(host.docker.internal)--> proxy in your pi
+//   sandbox --(own internal network: no route out)--> gate --(host.docker.internal)--> proxy in your pi
 //
 // Both containers expect a heartbeat on stdin from this process and remove themselves when it
 // stops, so nothing is left behind however pi exits (docker doesn't reliably pass on EOF).
@@ -13,7 +13,6 @@ import { within } from './paths.js';
 
 const DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../docker');
 const DOCKER = process.env.IRONHARNESS_DOCKER || 'docker';
-export const NETWORK = process.env.IRONHARNESS_NETWORK || 'ih-net';
 export const TOOLS_DIR = '/ih/tools';
 
 export function docker(args, { input, timeout = 60_000 } = {}) {
@@ -36,7 +35,7 @@ export async function available() {
 
 export function imageTag() {
   const h = crypto.createHash('sha256');
-  for (const f of ['Dockerfile', 'gate.js']) h.update(fs.readFileSync(path.join(DIR, f)));
+  for (const f of ['Dockerfile', 'gate.js', 'ih-forward']) h.update(fs.readFileSync(path.join(DIR, f)));
   return `ironharness-sandbox:${h.digest('hex').slice(0, 12)}`;
 }
 
@@ -52,14 +51,15 @@ export function buildImage({ tag = imageTag(), args = [] } = {}) {
   });
 }
 
-async function ensureNetwork() {
-  const exists = () => docker(['network', 'inspect', NETWORK, '-f', '{{.Internal}}']).then(b => b.toString().trim(), () => null);
-  let internal = await exists();
-  if (internal === null) {
-    await docker(['network', 'create', '--internal', '--label', 'ironharness=net', NETWORK]).catch(() => {}); // another session may have won
-    internal = await exists();
+// Every agent gets a network of its own, so one can't talk to another's containers.
+async function ensureNetwork(name) {
+  const exists = () => docker(['network', 'inspect', name, '-f', '{{.Internal}}']).then(b => b.toString().trim(), () => null);
+  if (await exists() === null) {
+    // Sweep up after sessions that were killed. Networks in use are never pruned, new ones are spared.
+    await docker(['network', 'prune', '-f', '--filter', 'label=ironharness=net', '--filter', 'until=10m']).catch(() => {});
+    await docker(['network', 'create', '--internal', '--label', 'ironharness=net', name]);
   }
-  if (internal !== 'true') throw new Error(`docker network ${NETWORK} is not internal; remove it (docker network rm ${NETWORK}) and try again`);
+  if (await exists() !== 'true') throw new Error(`docker network ${name} is not internal`);
 }
 
 const HARDEN = ['--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges'];
@@ -136,7 +136,7 @@ export function guards(dir) {
 /** One session's sandbox. `mounts` are host paths that appear at the same path inside. */
 export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag() }) {
   const id = crypto.randomBytes(3).toString('hex');
-  const name = `ih-box-${id}`, gateName = `ih-gate-${id}`;
+  const name = `ih-box-${id}`, gateName = `ih-gate-${id}`, network = `ih-net-${id}`;
   const mounts = new Map(); // host path -> 'ro' | 'rw'
   let gate = null, box = null, proxyUrl = null, target = null, startedKey = null, generation = 0;
   let active = 0, idle = [], lock = Promise.resolve();
@@ -146,6 +146,8 @@ export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag(
   function runArgs() {
     const e = { HOME: '/home/node', ...TOOL_ENV, LANG: 'C.UTF-8', TERM: 'dumb',
       HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, http_proxy: proxyUrl, https_proxy: proxyUrl, NODE_USE_ENV_PROXY: '1',
+      // localhost is the sandbox itself (its own dev servers); your computer is host.docker.internal.
+      NO_PROXY: 'localhost,127.0.0.1,::1', no_proxy: 'localhost,127.0.0.1,::1',
       // Mounted files show up with another owner id; without this git refuses to work.
       GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'safe.directory', GIT_CONFIG_VALUE_0: '*', ...env };
     const vols = [];
@@ -154,7 +156,7 @@ export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag(
       vols.push('-v', `${p}:${p}${mode === 'ro' ? ':ro' : ''}`);
       if (mode === 'rw') for (const [g, m] of guards(p)) if (!mounts.has(g)) vols.push('-v', `${g}:${g}${m === 'ro' ? ':ro' : ''}`);
     }
-    return ['--label', 'ironharness=box', '--hostname', 'ironharness', '--network', NETWORK, '--user', '1000:1000', ...HARDEN,
+    return ['--label', 'ironharness=box', '--hostname', 'ironharness', '--network', network, '--user', '1000:1000', ...HARDEN,
       '--tmpfs', '/tmp:rw,exec,nosuid,nodev,size=1g,mode=1777', '--tmpfs', '/home/node:rw,exec,nosuid,nodev,size=512m,uid=1000,gid=1000,mode=0755',
       '--pids-limit', String(limits.pids || 512), '--memory', limits.memory || '4g', '--cpus', String(limits.cpus || 4),
       ...vols, '-v', `${toolsDir}:${TOOLS_DIR}`,
@@ -172,11 +174,11 @@ export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag(
 
   // The gate starts on the default bridge (so it can reach the host), then joins the internal network.
   async function startGate() {
-    await ensureNetwork();
+    await ensureNetwork(network);
     await docker(['rm', '-f', gateName]).catch(() => {});
     gate = await attached(gateName, ['--label', 'ironharness=gate', ...HARDEN, '--memory', '128m', '--pids-limit', '64',
       '--add-host', 'host.docker.internal:host-gateway', '-e', `TARGET=${target}`, tag, 'node', '/opt/ih/gate.js'], 'ready');
-    await docker(['network', 'connect', NETWORK, gateName]);
+    await docker(['network', 'connect', network, gateName]);
   }
 
   // (Re)start the sandbox if it isn't running with the current mounts. Waits for running commands.
@@ -261,6 +263,7 @@ export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag(
       const g = gate; gate = null; target = null;
       await removeBox();
       if (g) await docker(['rm', '-f', gateName]).catch(() => {});
+      await docker(['network', 'rm', network]).catch(() => {});
     },
   };
 }

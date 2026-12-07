@@ -26,8 +26,9 @@ test('ih end to end', { skip, timeout: 600_000 }, async t => {
   const env = { ...process.env, GIT_CONFIG_GLOBAL: path.join(root, 'gitconfig'), IRONHARNESS_HOME: path.join(root, 'ih'), PI_CODING_AGENT_DIR: mockPiDir(model.address().port, fs.mkdtempSync(path.join(root, 'pi-'))), FAKE_API_KEY: 'sk-should-not-leak' };
   t.after(() => { model.close(); fs.rmSync(root, { recursive: true, force: true }); });
 
-  const ih = (...prompt) => new Promise((resolve, reject) => {
-    const child = execFile(process.execPath, [IH, '-p', prompt.join('\n')], { cwd: project, env, timeout: 120_000 },
+  const ih = (...prompt) => ihWith([], ...prompt);
+  const ihWith = (flags, ...prompt) => new Promise((resolve, reject) => {
+    const child = execFile(process.execPath, [IH, ...flags, '-p', prompt.join('\n')], { cwd: project, env, timeout: 120_000 },
       (err, stdout, stderr) => err ? reject(new Error(stderr || err.message)) : resolve(stdout));
     child.stdin.end();
   });
@@ -70,6 +71,25 @@ test('ih end to end', { skip, timeout: 600_000 }, async t => {
   });
   await t.test('no network without your approval, directly or through the proxy', async () => {
     assert.match(await bash('curl -sS https://example.com 2>&1; echo; curl -sS -m 5 --noproxy "*" https://1.1.1.1 2>&1'), /403[\s\S]*(Failed to connect|Couldn't connect|timed out)/);
+  });
+  await t.test('localhost is the sandbox itself; your Mac only as the flags say', async () => {
+    const service = (await import('node:http')).createServer((q, r) => r.end('from-the-mac'));
+    await new Promise(r => service.listen(0, '127.0.0.1', r));
+    const port = service.address().port;
+    try {
+      assert.match(await bash('python3 -m http.server 3000 >/dev/null 2>&1 & sleep 1; curl -sS -o /dev/null -w "own:%{http_code}" http://localhost:3000; kill %1'), /own:200/);
+      const reach = `curl -sS http://host.docker.internal:${port}/ 2>&1`;
+      assert.doesNotMatch(await bash(reach), /from-the-mac/);
+      assert.match(await ihWith(['--mac', String(port)], tool('bash', { command: reach })), /from-the-mac/);
+      // A raw TCP client, as a database driver would be.
+      const raw = `ih-forward ${port} 7000 >/dev/null 2>&1 & sleep 1; curl -sS --noproxy "*" http://localhost:7000/; kill %1`;
+      assert.match(await ihWith(['--mac', 'all'], tool('bash', { command: raw })), /from-the-mac/);
+      assert.doesNotMatch(await ihWith(['--mac', 'off'], tool('bash', { command: raw })), /from-the-mac/);
+    } finally { service.close(); }
+  });
+  await t.test('--net locked allows only what you name', async () => {
+    const check = tool('bash', { command: 'for h in example.com example.org; do curl -s -o /dev/null -w "$h=%{http_code} " https://$h; done; true' });
+    assert.match(await ihWith(['--net', 'locked', '--allow', 'example.com'], check), /example\.com=200 example\.org=000/);
   });
   await t.test('long output can be read back from the saved file', async () => {
     const saved = /(\/[^\]\s]*pi-bash-[0-9a-f]+\.log)/.exec(await bash('seq 1 100000'))?.[1];

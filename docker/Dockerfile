@@ -18,6 +18,7 @@ RUN npm install -g --ignore-scripts --no-audit --no-fund pnpm typescript tsx \
  && npm cache clean --force
 
 COPY gate.js /opt/ih/gate.js
+COPY --chmod=755 ih-forward /usr/local/bin/ih-forward
 
 USER node
 ENV HOME=/home/node

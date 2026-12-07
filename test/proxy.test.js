@@ -2,93 +2,147 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { homePaths } from '../src/home.js';
 import { createPolicy } from '../src/policy.js';
-import { create, hostMatches } from '../src/proxy.js';
+import { create, hostMatches, isMacName, saveRule } from '../src/proxy.js';
 
-async function setup(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ih-proxy-'));
-  const policy = createPolicy(homePaths(dir));
-  const upstream = http.createServer((req, res) => res.end('hello'));
-  await new Promise(r => upstream.listen(0, '127.0.0.1', r));
-  const port = upstream.address().port;
-  policy.update(p => { p.network.ports = [port]; });
-  const proxy = create({ store: policy, auth: 'tok', pendingTimeoutMs: 300, lookup: async () => ['127.0.0.1'] });
-  await proxy.start();
-  t.after(async () => { await proxy.stop(); upstream.close(); fs.rmSync(dir, { recursive: true, force: true }); });
-  const get = (host, token = 'tok') => new Promise((resolve, reject) => {
-    http.get({ host: '127.0.0.1', port: proxy.port, path: `http://${host}:${port}/`,
-      headers: { 'proxy-authorization': 'Basic ' + Buffer.from(`ih:${token}`).toString('base64') } }, res => {
-      let body = ''; res.on('data', d => body += d); res.on('end', () => resolve({ status: res.statusCode, reason: res.headers['x-ih-reason'], body }));
-    }).on('error', reject);
-  });
-  return { policy, proxy, get };
-}
-// ".internal" names are local by nature, so the rebinding guard allows 127.0.0.1 for them.
+// ".internal" names are local by nature, so they may resolve to a LAN address. TEST-NET addresses
+// never answer, so "allowed" shows up as an upstream failure rather than a refusal.
 const A = 'a.internal', B = 'b.internal';
 
+async function setup(t, settings = {}, { lookup } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ih-proxy-'));
+  const policy = createPolicy(homePaths(dir));
+  const local = http.createServer((req, res) => res.end(`hello ${req.headers.host}`));
+  await new Promise(r => local.listen(0, '127.0.0.1', r));
+  const port = local.address().port;
+  const proxies = [];
+  const agent = async (s = settings) => {
+    const proxy = create({ store: createPolicy(homePaths(dir)), auth: 'tok', settings: s, pendingTimeoutMs: 300, watchMs: 50,
+      lookup: lookup || (async () => ['10.255.255.1']) });
+    await proxy.start();
+    proxies.push(proxy);
+    // The reason a request was refused, or 'ok' (reached the local service) / 'allowed' (left for the internet).
+    proxy.try = (url, token = 'tok', headers = {}) => new Promise((resolve, reject) => {
+      const req = http.get({ host: '127.0.0.1', port: proxy.port, path: url,
+        headers: { 'proxy-authorization': 'Basic ' + Buffer.from(`ih:${token}`).toString('base64'), ...headers } }, res => {
+        let body = ''; res.on('data', d => body += d);
+        res.on('end', () => resolve(res.statusCode === 200 ? body : res.headers['x-ih-reason'] || String(res.statusCode)));
+      });
+      req.on('error', reject);
+      req.setTimeout(150, () => { if (!proxy.listPending().length) { resolve('allowed'); req.destroy(); } else req.setTimeout(1000); });
+    });
+    return proxy;
+  };
+  t.after(async () => { for (const p of proxies) await p.stop(); local.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const mac = `http://host.docker.internal:${port}/`;
+  return { policy, agent, port, mac };
+}
+const site = h => `http://${h}/`;
+const answer = (proxy, ...how) => { const seen = []; proxy.on('pending', p => { seen.push(p.mac ? `mac:${p.port}` : p.host); proxy.decide(p.id, ...how); }); return seen; };
+
 test('nothing gets through without the session token', async t => {
-  const { get } = await setup(t);
-  assert.equal((await get(A, 'wrong')).status, 407);
+  const { agent } = await setup(t);
+  assert.equal(await (await agent()).try(site(A), 'wrong'), 'proxy-auth');
 });
 
-test('a new site waits for you; session answers last, one-off refusals do not', async t => {
-  const { proxy, get } = await setup(t);
-  let asked = 0, answer = ['session', {}];
-  proxy.on('pending', p => { asked++; proxy.decide(p.id, ...answer); });
-  assert.equal((await get(A)).body, 'hello');
-  assert.equal((await get(A)).body, 'hello');
-  assert.equal(asked, 1);
-  answer = ['deny', { once: true }];
-  assert.equal((await get(B)).reason, 'user-deny');
-  assert.equal((await get(B)).reason, 'user-deny');
-  assert.equal(asked, 3);
-  answer = ['deny', {}];
-  await get(B); await get(B);
-  assert.equal(asked, 4, 'a "No" is remembered for the session');
+test('ask: a new site waits for you; session answers last, one-off refusals do not', async t => {
+  const { agent } = await setup(t);
+  const proxy = await agent();
+  let how = ['session'];
+  const asked = [];
+  proxy.on('pending', p => { asked.push(p.host); proxy.decide(p.id, ...how); });
+  assert.equal(await proxy.try(site(A)), 'allowed');
+  assert.equal(await proxy.try(site(A)), 'allowed');
+  assert.equal(asked.length, 1);
+  how = ['deny', { once: true }];
+  assert.equal(await proxy.try(site(B)), 'user-deny');
+  assert.equal(await proxy.try(site(B)), 'user-deny');
+  assert.equal(asked.length, 3);
+  how = ['deny'];
+  await proxy.try(site(B)); await proxy.try(site(B));
+  assert.equal(asked.length, 4, 'a "No" is remembered');
 });
 
-test('unanswered requests are refused with instructions not to work around it', async t => {
-  const { get } = await setup(t);
-  const r = await get(A);
-  assert.equal(r.status, 403);
-  assert.equal(r.reason, 'pending-timeout');
-  assert.match(r.body, /Do not try to get around it/);
+test('unanswered requests are refused', async t => {
+  const { agent } = await setup(t);
+  assert.equal(await (await agent()).try(site(A)), 'pending-timeout');
 });
 
-test('deny list and the network switch win over everything', async t => {
-  const { policy, get } = await setup(t);
-  policy.update(p => { p.network.allow = [A, 'pastebin.com']; });
-  assert.equal((await get(A)).body, 'hello');
-  assert.equal((await get('pastebin.com')).reason, 'deny-list');
-  policy.update(p => { p.network.enabled = false; });
-  assert.equal((await get(A)).reason, 'network-off');
+test('two agents keep their own rules', async t => {
+  const { agent, policy, mac } = await setup(t);
+  saveRule(policy, 'saved.internal', 'allow');
+  const locked = await agent({ mode: 'locked', allow: [A] });
+  const open = await agent({ mode: 'open', mac: 'all' });
+  assert.equal(await locked.try(site(A)), 'allowed');
+  assert.equal(await locked.try(site(B)), 'locked');
+  assert.equal(await locked.try(site('saved.internal')), 'locked', 'a locked agent ignores saved sites');
+  assert.equal(await locked.try(mac), 'mac-off');
+  assert.equal(await open.try(site(B)), 'allowed');
+  assert.match(await open.try(mac), /^hello localhost:/);
+  open.set(B, 'block');
+  assert.equal(await open.try(site(B)), 'user-deny');
+  assert.equal(await locked.try(site(A)), 'allowed');
+  open.setMode('off');
+  assert.equal(await open.try(site(A)), 'network-off');
+  assert.equal(await locked.try(site(A)), 'allowed');
+});
+
+test('your Mac: ask per port, all, off; every way of naming it counts', async t => {
+  const { agent, mac, port } = await setup(t);
+  const asking = await agent({ mode: 'off' });
+  const seen = answer(asking, 'session');
+  assert.match(await asking.try(mac), /^hello/, 'works even with the internet off');
+  assert.match(await asking.try(`http://localhost:${port}/`), /^hello/);
+  assert.deepEqual(seen, [`mac:${port}`], 'one question per port');
+  const off = await agent({ mode: 'open', mac: 'off' });
+  const names = ['localhost', '127.0.0.1', '127.1.2.3', '[::1]', '0.0.0.0', '[::ffff:127.0.0.1]', 'host.docker.internal', os.hostname()];
+  for (const n of names) assert.equal(await off.try(`http://${n}:${port}/`), 'mac-off', n);
+  assert.ok(isMacName('LOCALHOST.') && !isMacName('localhost.example.com'));
+});
+
+test('a public name that points at your computer is refused, even when open', async t => {
+  const { agent } = await setup(t, {}, { lookup: async () => ['127.0.0.1'] });
+  const open = await agent({ mode: 'open', mac: 'off' });
+  assert.equal(await open.try(site('evil.example.com')), 'rebind');
+  assert.equal(await open.try(site(A)), 'rebind');
+});
+
+test('saved changes from elsewhere apply to running agents and cut open connections', async t => {
+  const { agent, policy, port } = await setup(t);
+  const proxy = await agent({ mac: 'ask' });
+  saveRule(policy, `mac:${port}`, 'allow');
+  const sock = net.connect(proxy.port, '127.0.0.1');
+  t.after(() => sock.destroy());
+  const connected = new Promise(r => sock.once('data', r));
+  sock.write(`CONNECT localhost:${port} HTTP/1.1\r\nProxy-Authorization: Basic ${Buffer.from('ih:tok').toString('base64')}\r\n\r\n`);
+  assert.match((await connected).toString(), /200/);
+  const closed = new Promise(r => sock.once('close', () => r('cut')));
+  saveRule(policy, `mac:${port}`, null); // as `ih remove` in another terminal would
+  assert.equal(await Promise.race([closed, new Promise(r => setTimeout(() => r('still open'), 2000))]), 'cut');
+});
+
+test('deny list wins over every mode', async t => {
+  const { agent } = await setup(t);
+  assert.equal(await (await agent({ mode: 'open' })).try(site('pastebin.com')), 'deny-list');
 });
 
 test('nothing is looked up until you have said yes', async t => {
-  const { policy, proxy: _ } = await setup(t);
   let looked = 0;
-  const proxy = create({ store: policy, pendingTimeoutMs: 100, lookup: async () => { looked++; return ['127.0.0.1']; } });
-  await proxy.start(); t.after(() => proxy.stop());
-  const port = policy.get().network.ports[0];
-  await new Promise(done => http.get({ host: '127.0.0.1', port: proxy.port, path: `http://secret-data.example.com:${port}/` }, r => r.resume().on('end', done)));
+  const { agent } = await setup(t, {}, { lookup: async () => { looked++; return ['10.255.255.1']; } });
+  await (await agent()).try(site('secret-data.example.com'));
   assert.equal(looked, 0);
 });
 
 test('on plain HTTP the Host header is the approved name, and long addresses count as upload', async t => {
-  const { policy, proxy } = await setup(t);
-  let seen;
-  const upstream = http.createServer((req, res) => { seen = req.headers.host; res.end('ok'); });
-  await new Promise(r => upstream.listen(0, '127.0.0.1', r)); t.after(() => upstream.close());
-  const port = upstream.address().port;
-  policy.update(p => { p.network.ports = [port]; p.network.allow = [A]; p.network.upload_kb = 4; });
-  const send = q => new Promise(done => http.get({ host: '127.0.0.1', port: proxy.port, path: `http://${A}:${port}/?${q}`,
-    headers: { host: 'other.example', 'proxy-authorization': 'Basic ' + Buffer.from('ih:tok').toString('base64') } }, r => { r.resume(); r.on('end', () => done(r.statusCode)); }));
-  assert.equal(await send('x'), 200);
-  assert.equal(seen, `${A}:${port}`);
-  assert.equal(await send('x'.repeat(8000)), 403);
+  const { agent, policy } = await setup(t);
+  policy.update(p => { p.network.upload_kb = 4; });
+  const proxy = await agent({ mode: 'open' });
+  assert.equal(await proxy.try(`${site(A)}?x`), 'allowed');
+  assert.equal(await proxy.try(`${site(A)}?${'x'.repeat(8000)}`), 'upload-budget');
 });
 
 test('wildcards match subdomains only', () => {

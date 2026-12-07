@@ -9,7 +9,9 @@ export const DEFAULT_DENY = ['pastebin.com', '*.pastebin.com', 'paste.ee', 'hast
   'requestbin.com', '*.ngrok.io', '*.ngrok-free.app', '*.trycloudflare.com', '*.loca.lt', 'hooks.slack.com'];
 
 export const DEFAULTS = {
-  network: { enabled: true, lan_default: false, allow: [], deny: DEFAULT_DENY, temp: [], ports: [80, 443],
+  // mode: off | locked | ask | open   (internet, for new agents; `ih --net` overrides per agent)
+  // mac:  off | listed | ask | all    (services on this computer; `ih --mac` overrides per agent)
+  network: { mode: 'ask', mac: 'ask', allow: [], mac_ports: [], deny: DEFAULT_DENY, ports: [80, 443],
              upload_kb: 512, upload_window_min: 10, upload_overrides: {} },
   // Folders and files you chose to "always allow", per project: { "<project dir>": [{ path, mode }] }
   shares: {},
@@ -37,8 +39,6 @@ export function createPolicy(paths) {
     update(fn) {
       const draft = load();
       fn(draft);
-      const now = Date.now();
-      draft.network.temp = draft.network.temp.filter(t => t.expires > now);
       const tmp = `${paths.policy}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(draft, null, 2) + '\n', { mode: 0o600 });
       fs.renameSync(tmp, paths.policy);
