@@ -17,6 +17,8 @@ export const DEFAULTS = {
   shares: {},
   voice: { model: 'ggml-small.en.bin', language: null, command: null },
   limits: { memory: '4g', cpus: 4, pids: 512 },
+  // pi extensions to load as well (paths under ~/.pi, or builtin:<name>). They run on your Mac.
+  extensions: [],
 };
 
 function merge(base, over) {
@@ -29,16 +31,24 @@ function merge(base, over) {
 export function createPolicy(paths, who = {}) {
   const ev = new EventEmitter();
   let last = structuredClone(DEFAULTS);
+  let broken = null;
   function load() {
-    try { last = merge(structuredClone(DEFAULTS), JSON.parse(fs.readFileSync(paths.policy, 'utf8'))); }
-    catch (e) { if (e.code === 'ENOENT') last = structuredClone(DEFAULTS); /* half-edited file: keep the last good one */ }
+    try { last = merge(structuredClone(DEFAULTS), JSON.parse(fs.readFileSync(paths.policy, 'utf8'))); broken = null; }
+    catch (e) {
+      if (e.code === 'ENOENT') { last = structuredClone(DEFAULTS); broken = null; }
+      else broken = `${paths.policy} can't be read (${e.message}). Fix it or delete it.`; // meanwhile keep the last good one
+    }
     return structuredClone(last);
   }
   return Object.assign(ev, {
     paths,
     get: load,
+    /** Why the file can't be used, or null. */
+    problem() { load(); return broken; },
     update(fn) {
       const draft = load();
+      // Writing now would replace your file with what we managed to read.
+      if (broken) throw new Error(broken);
       fn(draft);
       const tmp = `${paths.policy}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(draft, null, 2) + '\n', { mode: 0o600 });

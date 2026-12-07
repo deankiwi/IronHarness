@@ -38,6 +38,11 @@ test('ih end to end', { skip, timeout: 600_000 }, async t => {
   await t.test('only the sandboxed tools exist', async () => {
     assert.match(await ih('/tools'), /TOOLS read,write,edit,bash,request_access\s*$/);
   });
+  await t.test('pi flags that would reach your Mac are refused', async () => {
+    for (const flags of [['--tools', 'read,grep'], ['--approve'], ['-e', 'x.ts']]) await assert.rejects(ihWith(flags, 'hello'), /ih: /);
+    // Even if a tool that isn't sandboxed gets switched on some other way.
+    assert.match(await ih(tool('grep', { pattern: 'outside', path: outside })), /not (one|found)/);
+  });
   await t.test('commands run in the container, in the project, without your environment', async () => {
     const out = await bash('hostname; uname -s; pwd; env');
     assert.match(out, /ironharness\nLinux/);

@@ -8,6 +8,7 @@ import { createPolicy } from '../src/policy.js';
 import { checkShare, cleanPath } from '../src/paths.js';
 import { unsafeProjectFiles } from '../src/guard.js';
 import { guards } from '../src/sandbox.js';
+import { findPi, checkVersion, nodeProblem, unsafeFlag, chosenExtensions, switchedOff, modelSwapped } from '../src/pi.js';
 import { execFileSync } from 'node:child_process';
 import { cleanTranscript } from '../src/voice.js';
 
@@ -90,4 +91,54 @@ test('what git on your Mac would run is held read-only', t => {
   for (const p of ['.git/commondir', '.git/config', '.git/hooks', '.husky']) assert.ok(held.includes(p), p);
   assert.equal(fs.readFileSync(path.join(dir, '.git/commondir'), 'utf8'), '.\n');
   execFileSync('git', ['-C', dir, 'status']);
+});
+
+test('flags that would step outside the sandbox are refused', () => {
+  for (const bad of [['-a'], ['--approve'], ['-e', 'x.ts'], ['--extension', 'builtin:mcp'], ['--tools', 'read,grep'], ['-t', '+grep']])
+    assert.ok(unsafeFlag(bad), bad.join(' '));
+  for (const fine of [[], ['-c'], ['-p', 'hello'], ['--tools', 'read'], ['--model', 'x', '--thinking', 'low'], ['-p', '--', '-a']])
+    assert.equal(unsafeFlag(fine), null, fine.join(' '));
+});
+
+test('pi is found, including from its own installer, and its version checked', t => {
+  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const release = path.join(dir, 'install/releases/9.9.9/node_modules/@earendil-works/pi-coding-agent');
+  fs.mkdirSync(release, { recursive: true });
+  fs.mkdirSync(path.join(dir, 'bin'));
+  fs.writeFileSync(path.join(release, 'package.json'), '{"name":"@earendil-works/pi-coding-agent","version":"9.9.9"}');
+  fs.writeFileSync(path.join(dir, 'install/current-version'), '9.9.9\n');
+  fs.writeFileSync(path.join(dir, 'bin/pi'), '#!/bin/sh\n');
+  assert.equal(findPi({ PATH: path.join(dir, 'bin') }), release);
+  assert.equal(findPi({ PATH: path.join(dir, 'nothing') }), null);
+  assert.ok(checkVersion('0.84.4').error);
+  assert.ok(checkVersion('9.9.9').warning);
+  assert.deepEqual(checkVersion('1.8.3'), {});
+  assert.ok(nodeProblem('20.11.0'));
+  assert.equal(nodeProblem('22.19.0'), null);
+});
+
+test('only extensions the agent can never edit are loaded', t => {
+  const home = tmp(); t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const agentDir = path.join(home, '.pi/agent');
+  fs.mkdirSync(path.join(agentDir, 'extensions'), { recursive: true });
+  for (const f of ['.pi/agent/extensions/mine.ts', 'project.ts']) fs.writeFileSync(path.join(home, f), '');
+  const opts = { home, agentDir };
+  assert.deepEqual(chosenExtensions(['~/.pi/agent/extensions/mine.ts', 'builtin:llama.cpp'], opts), [path.join(agentDir, 'extensions/mine.ts'), 'builtin:llama.cpp']);
+  assert.throws(() => chosenExtensions(['~/project.ts'], opts), /under ~\/\.pi/);
+  fs.symlinkSync(path.join(home, 'project.ts'), path.join(agentDir, 'extensions/link.ts'));
+  assert.throws(() => chosenExtensions(['~/.pi/agent/extensions/link.ts'], opts), /under ~\/\.pi/);
+  assert.deepEqual(switchedOff(agentDir, []), ['2 extensions']);
+  fs.writeFileSync(path.join(agentDir, 'settings.json'), '{"defaultProvider":"local"}');
+  assert.match(modelSwapped({ provider: 'anthropic', id: 'x' }, [], agentDir), /"local"/);
+  assert.equal(modelSwapped({ provider: 'anthropic', id: 'x' }, ['--model', 'y'], agentDir), null);
+});
+
+test('a broken settings file is reported and never overwritten', t => {
+  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const paths = homePaths(dir);
+  fs.writeFileSync(paths.policy, '{ "network": { "mode": "locked" }, }');
+  const policy = createPolicy(paths);
+  assert.match(policy.problem(), /can't be read/);
+  assert.throws(() => policy.update(p => p.network.allow.push('x.example')), /can't be read/);
+  assert.match(fs.readFileSync(paths.policy, 'utf8'), /locked/);
 });

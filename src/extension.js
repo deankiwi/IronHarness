@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createPolicy, DEFAULT_DENY } from './policy.js';
 import { toolsFor } from './home.js';
+import { SANDBOXED_TOOLS, piDir, switchedOff, modelSwapped } from './pi.js';
 import { create as createProxy, NET_MODES, MAC_MODES } from './proxy.js';
 import { createSandbox } from './sandbox.js';
 import { createVoice } from './voice.js';
@@ -15,7 +16,7 @@ import { holdForAnswers } from './hold.js';
 import { checkShare, realPath, within } from './paths.js';
 import { unsafeProjectFiles } from './guard.js';
 
-export const TOOLS = ['read', 'write', 'edit', 'bash', 'request_access'];
+export const TOOLS = SANDBOXED_TOOLS;
 
 // Paths that mean the sandbox's own filesystem, never a request for something on your Mac.
 const SANDBOX_OWN = /^\/(tmp|ih|home\/node|usr|bin|sbin|lib\w*|etc|opt|proc|sys|dev|var|run)(\/|$)/;
@@ -63,7 +64,7 @@ const MAC_NOTE = {
   ask: "Services on the user's computer: each new port raises a question for them.", all: "Services on the user's computer: every port is open.",
 };
 
-export function createExtension({ piSdk, tui, paths, project, repo = null, env = {}, network = {} }) {
+export function createExtension({ piSdk, tui, paths, project, repo = null, env = {}, network = {}, args = [], extensions = [] }) {
   const policy = createPolicy(paths, { agent: crypto.randomBytes(3).toString('hex'), project });
   const token = crypto.randomBytes(24).toString('hex');
   const proxy = createProxy({ store: policy, auth: token, settings: network });
@@ -248,7 +249,10 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
         const answer = await ask(`Let the agent connect to ${what}?`, [YES, ALWAYS, NO], { signal: gone.signal });
         if (gone.signal.aborted) return;
         if (answer === YES) proxy.decide(id, 'session');
-        else if (answer === ALWAYS) proxy.decide(id, 'allow');
+        else if (answer === ALWAYS) {
+          try { proxy.decide(id, 'allow'); }
+          catch (e) { ui?.ui.notify(`Not saved, allowed for this agent only: ${e.message}`, 'warning'); proxy.decide(id, 'session'); }
+        }
         else proxy.decide(id, 'deny', { once: answer !== NO });
       } finally { proxy.off('resolved', onResolved); }
     });
@@ -431,6 +435,8 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
     pi.on('tool_call', event => {
       const { command, path: file } = event.input || {};
       policy.log({ type: 'tool', tool: event.toolName, ...(command !== undefined ? { command: String(command).slice(0, 2000) } : {}), ...(file !== undefined ? { path: String(file) } : {}) });
+      // Whatever else gets switched on (a flag, a plugin), only these run: the rest act on your Mac.
+      if (!SANDBOXED_TOOLS.includes(event.toolName)) return { block: true, reason: REFUSED(`IronHarness only runs its sandboxed tools; ${event.toolName} is not one.`) };
     });
 
     // `!command` typed by you runs in the sandbox too, so what you see matches what the agent sees.
@@ -451,7 +457,11 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       // Warm the sandbox up without holding the prompt back. `ui` is null again if the session has ended.
       start().then(offerRepo).catch(e => ui?.ui.notify(`Sandbox failed to start: ${e.message}`, 'error'));
       footer();
+      const swapped = modelSwapped(ctx.model, args);
+      if (swapped) ui ? ctx.ui.notify(swapped, 'warning') : console.error(`ironharness: ${swapped}`);
       if (!ui) return;
+      const off = _event.reason === 'startup' ? switchedOff(piDir(), extensions) : [];
+      if (off.length) ctx.ui.notify(`Off inside ih: ${off.join(', ')} from your pi setup (they would run outside the sandbox). See README, "Plugins".`, 'info');
       ui.ui.setEditorComponent((...args) => promptEditor(ctx, ...args));
       ui.ui.onTerminalInput(data => {
         if (tui.isKeyRelease(data)) return;

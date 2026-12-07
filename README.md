@@ -4,17 +4,82 @@
 like plain `pi` (your login, models, sessions and keybindings), but the model's commands and file access run in a
 locked-down container, and anything beyond your project folder is asked for right in the terminal.
 
-## Use it
+## Install
 
-Needs Docker (or OrbStack) and `pi` (`npm install -g @earendil-works/pi-coding-agent`).
+On a Mac with:
+
+- **Node 22.19 or later**
+- **OrbStack or Docker Desktop**, running
+- **pi 1.x** (`npm install -g @earendil-works/pi-coding-agent`; tested with 1.8)
 
 ```sh
-npm link           # once: puts `ih` on your PATH
+git clone <this repository> ~/ironharness
+cd ~/ironharness && npm link    # puts `ih` on your PATH; keep the folder, `ih` runs from it
+ih doctor                       # checks the above
+```
+
+Then tell pi which model to use. If you already use pi, there is nothing to do: `ih` uses the same login, models
+and default. Otherwise either sign in (`ih auth login`, or `/login` inside), or use a local model:
+
+### A model on your own hardware
+
+Any OpenAI-compatible server (vLLM, llama.cpp, LM Studio, Ollama…). In `~/.pi/agent/models.json`:
+
+```json
+{ "providers": { "local": {
+  "baseUrl": "http://localhost:11434/v1", "api": "openai-completions", "apiKey": "local",
+  "models": [{ "id": "YOUR-MODEL" }] } } }
+```
+
+and in `~/.pi/agent/settings.json`:
+
+```json
+{ "defaultProvider": "local", "defaultModel": "YOUR-MODEL" }
+```
+
+Merge these into the files if they already exist. `apiKey` is required even if your server ignores it. **Set the
+default**: otherwise pi may pick a cloud provider it has a key for. Some servers also need
+`"compat": { "supportsDeveloperRole": false }` on the provider.
+
+pi runs on your Mac, so it talks to the model directly; the sandbox's network rules don't apply to it and the agent
+needs no access to your model server.
+
+pi itself also contacts pi.dev (version and model lists), GitHub (to fetch `fd`/`rg` if missing) and npm (for
+packages in your settings) when it starts. To stop that, set `PI_OFFLINE=1` in your shell
+(`brew install fd ripgrep` first). `/share` and `/bug` upload things when you type them.
+
+## Use it
+
+```sh
 cd ~/projects/foo
 ih                 # that's it (first run builds the sandbox image)
 ```
 
-`ih -c` continues the last session, `ih -r` picks one, `ih -p "…"` is a one-off. Any pi flag works.
+`ih -c` continues the last session, `ih -r` picks one, `ih -p "…"` is a one-off. Most pi flags work; the ones that
+would run things on your Mac outside the sandbox (`-e`, `-a`, `--tools` naming other tools) are refused.
+
+### If you already have a pi setup
+
+| Works as usual | Off inside `ih` |
+|---|---|
+| login, `models.json`, settings, themes, prompt templates, your global `AGENTS.md`, sessions | extensions, skills, MCP servers, codemode, project `.pi` settings |
+
+The things in the right column would run on your Mac, outside the sandbox. `ih` says at startup what it left off,
+and warns if your default provider disappeared with it. `pi` itself is unaffected. Sessions are shared, so resuming
+an `ih` session with plain `pi` continues it without the sandbox.
+
+### Plugins
+
+To load an extension anyway, list it in `~/.ironharness/policy.json`:
+
+```json
+{ "extensions": ["~/.pi/agent/extensions/my-provider.ts", "builtin:llama.cpp"] }
+```
+
+Only paths under `~/.pi` (which the agent can never be given) and `builtin:` names are accepted. **A listed
+extension has full access to your Mac**: files, keys, network, and it can see or change what the agent does. List
+only code you would run yourself. Its commands and providers work; **tools** it adds stay off, because they would
+act outside the sandbox.
 
 ## What happens when it wants more
 
@@ -40,8 +105,6 @@ In the session:
 - **Hold space** to dictate: words appear in your prompt as you speak, let go to finish, then edit or send. Esc
   discards. A tapped space types as usual. Needs keyboard auto-repeat to be on and not set very slow. Local
   whisper.cpp, nothing leaves the Mac. Needs `brew install ffmpeg whisper-cpp` and `ih voice-setup`.
-
-`ih doctor` checks the setup.
 
 ## Network
 
@@ -97,7 +160,7 @@ Docker:    sandbox ── internal network ── gate
   be redirected to another config.
 - Tools it installs (`npm -g`, `pip --user`, `uv tool`, `go`/`cargo install`) persist per project in
   `~/.ironharness/tools/projects/`.
-- Only `read`, `write`, `edit`, `bash` and `request_access` exist. Other pi extensions, MCP, skills and project `.pi` config are off.
+- The only tools are `read`, `write`, `edit`, `bash` and `request_access`. Anything else is refused.
 - Settings: `~/.ironharness/policy.json` (allowed and blocked sites, shares, upload limit, voice model, limits).
 - Log: `~/.ironharness/log.jsonl`. One line per event, tagged with the agent and project: what each session started
   with, every command and file the agent used (not file contents), connections and your answers, shares, refusals

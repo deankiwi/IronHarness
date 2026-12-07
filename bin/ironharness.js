@@ -10,12 +10,14 @@ import { checkShare, within } from '../src/paths.js';
 import { NET_MODES } from '../src/proxy.js';
 import { unsafeProjectFiles } from '../src/guard.js';
 import * as box from '../src/sandbox.js';
+import { findPi, piVersion, checkVersion, nodeProblem, unsafeFlag, chosenExtensions, SANDBOXED_TOOLS } from '../src/pi.js';
+import { createPolicy } from '../src/policy.js';
 
 const HELP = `ih — pi, with its tools in a sandbox you control.
 
   ih                 start in this folder (the agent can read and change it, nothing else)
   ih <folder>        start in that folder
-  ih -c | -r         continue the last session | pick an earlier one (any pi flag works)
+  ih -c | -r         continue the last session | pick an earlier one (most pi flags work)
   ih -p "question"   one-off, non-interactive (anything that would need asking is refused)
 
 Network, for this agent only:
@@ -27,7 +29,8 @@ Saved for every agent (running ones pick changes up):
   ih sites                     show them
   ih allow|block|remove <site or mac:PORT>
 
-  ih doctor          check Docker, pi and voice
+  ih auth login      sign in (pi's own sign-in)
+  ih doctor          check Node, pi, Docker, settings and voice
   ih build           rebuild the sandbox image (--pull for fresh packages)
   ih voice-setup     download the local speech model for dictation
 
@@ -36,21 +39,14 @@ Inside:  hold space to dictate · /sandbox this agent's network and sharing · /
 const die = msg => { console.error(`ih: ${msg}`); process.exit(1); };
 const MODEL_URL = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/';
 
-/** The installed pi package (the one your `pi` command runs). */
-function findPi() {
-  const onPath = (process.env.PATH || '').split(path.delimiter).map(d => path.join(d, 'pi'));
-  for (const bin of [process.env.IRONHARNESS_PI, ...onPath].filter(Boolean)) {
-    let dir;
-    try { dir = path.dirname(fs.realpathSync(bin)); } catch { continue; }
-    for (; dir !== path.dirname(dir); dir = path.dirname(dir)) {
-      try { if (JSON.parse(fs.readFileSync(path.join(dir, 'package.json'))).name === '@earendil-works/pi-coding-agent') return dir; } catch {}
-    }
-  }
-  return die('pi is not installed. Install it with: npm install -g @earendil-works/pi-coding-agent');
-}
-
 async function loadPi() {
+  const old = nodeProblem();
+  if (old) die(old);
   const root = findPi();
+  if (!root) die('pi is not installed. Install it with: npm install -g @earendil-works/pi-coding-agent');
+  const { error, warning } = checkVersion(piVersion(root));
+  if (error) die(error);
+  if (warning) console.error(`ih: ${warning}`);
   const load = f => import(pathToFileURL(f).href);
   const piSdk = await load(path.join(root, 'dist/index.js'));
   const { setupCli } = await load(path.join(root, 'dist/cli/setup.js'));
@@ -113,9 +109,24 @@ function networkFlags(args) {
 }
 
 async function run(args) {
+  // Signing in is pi's own business and needs no sandbox.
+  if (args[0] === 'auth') {
+    const { piSdk, setupCli } = await loadPi();
+    setupCli();
+    return piSdk.main(args);
+  }
+  // Anything else after our flags would be sent to the model as a question.
+  if (['install', 'uninstall', 'update', 'list', 'config', 'mcp'].includes(args[0])) die(`that is a pi command: run \`pi ${args.join(' ')}\` instead. (Plugins are off inside ih; see "Plugins" in the README.)`);
   const network = networkFlags(args);
+  const unsafeArg = unsafeFlag(args);
+  if (unsafeArg) die(unsafeArg);
   if (args[0] && !args[0].startsWith('-') && fs.existsSync(args[0]) && fs.statSync(args[0]).isDirectory()) process.chdir(args.shift());
   const paths = homePaths();
+  const policy = createPolicy(paths);
+  // Starting on defaults could be looser than what you wrote, so say so instead.
+  const broken = policy.problem();
+  if (broken) die(broken);
+  const extensions = chosenExtensions(policy.get().extensions);
   let project;
   try { project = checkShare(process.cwd(), { ironHome: paths.home }).path; }
   catch (e) { die(`${e.message}.\n    cd into a project folder and run ih there.`); }
@@ -128,18 +139,18 @@ async function run(args) {
     await box.buildImage();
   }
   const { piSdk, setupCli, tui } = await loadPi();
-  const { createExtension, TOOLS } = await import('../src/extension.js');
-  const factory = createExtension({ piSdk, tui, paths, project, repo, network, env: gitIdentity() });
+  const { createExtension } = await import('../src/extension.js');
+  const factory = createExtension({ piSdk, tui, paths, project, repo, network, env: gitIdentity(), args, extensions });
   setupCli();
-  // Only IronHarness's sandboxed tools exist: no other extensions (MCP, codemode, …), no project
-  // .pi config, no skills (their files live outside the sandbox).
-  await piSdk.main(['--no-extensions', '--no-approve', '--no-skills', '--tools', TOOLS.join(','), ...args],
+  // Only IronHarness's sandboxed tools exist: no other extensions (MCP, codemode, …) unless you
+  // listed them, no project .pi config, no skills (their files live outside the sandbox).
+  await piSdk.main(['--no-extensions', '--no-approve', '--no-skills', '--tools', SANDBOXED_TOOLS.join(','), ...extensions.flatMap(e => ['-e', e]), ...args],
     { extensionFactories: [{ name: 'ironharness', hidden: true, factory }] });
 }
 
 async function editSaved(list, [target]) {
   if (!target) die(`usage: ih ${list || 'remove'} <site or mac:PORT>`);
-  const { createPolicy } = await import('../src/policy.js');
+  if (/^(npm|git):/.test(target)) die(`that is a pi command: run \`pi remove ${target}\` instead.`);
   const { saveRule } = await import('../src/proxy.js');
   saveRule(createPolicy(homePaths()), target, list);
   console.log(`${target}: ${list ? `${list}ed` : 'removed'} (saved for every agent)`);
@@ -151,7 +162,7 @@ const commands = {
   async block(args) { await editSaved('block', args); },
   async remove(args) { await editSaved(null, args); },
   async sites() {
-    const { createPolicy, DEFAULT_DENY } = await import('../src/policy.js');
+    const { DEFAULT_DENY } = await import('../src/policy.js');
     const n = createPolicy(homePaths()).get().network;
     console.log(`new agents:  internet ${n.mode}, your Mac ${n.mac}`);
     console.log(`allowed:     ${[...n.allow, ...n.mac_ports.map(p => `mac:${p}`)].join(', ') || '(nothing yet)'}`);
@@ -165,28 +176,31 @@ const commands = {
     const paths = homePaths();
     let bad = 0;
     const row = (ok, label, hint) => { console.log(`${ok ? '✓' : '✗'} ${label}${!ok && hint ? `  — ${hint}` : ''}`); if (!ok) bad++; };
+    row(!nodeProblem(), `Node ${process.versions.node}`, nodeProblem());
+    const root = findPi();
+    const version = root && piVersion(root);
+    const { error, warning } = root ? checkVersion(version) : {};
+    row(root && !error, root ? `pi ${version}${warning ? ' (newer than tested)' : ''}` : 'pi', error || 'npm install -g @earendil-works/pi-coding-agent');
     const a = await box.available();
     row(a.ok, 'Docker is running', a.reason);
     if (a.ok) row(await box.imageReady(), 'sandbox image built', 'built on first `ih`, or: ih build');
-    const { root } = await loadPi();
-    row(true, `pi ${JSON.parse(fs.readFileSync(path.join(root, 'package.json'))).version}`);
-    const { createPolicy } = await import('../src/policy.js');
-    const { createVoice } = await import('../src/voice.js');
     const policy = createPolicy(paths);
+    row(!policy.problem(), 'settings (policy.json)', policy.problem());
+    const { createVoice } = await import('../src/voice.js');
     const why = createVoice({ config: () => policy.get().voice, modelsDir: paths.models }).problem();
-    row(!why, 'dictation (hold space)', why);
+    // Dictation is optional, so it doesn't fail the check.
+    console.log(`${why ? '-' : '✓'} dictation, optional (hold space)${why ? `  — ${why}` : ''}`);
     process.exitCode = bad ? 1 : 0;
   },
   async 'voice-setup'() {
     const paths = homePaths();
-    const { createPolicy } = await import('../src/policy.js');
     const { model: set } = createPolicy(paths).get().voice;
     const model = /^ggml-[\w.-]+\.bin$/.test(set) ? set : 'ggml-small.en.bin';
     const dest = path.join(paths.models, model);
     if (!fs.existsSync(dest)) {
       console.log(`Downloading ${model} to ${dest}…`);
       const r = spawnSync('curl', ['-fL', '--progress-bar', '-o', `${dest}.part`, MODEL_URL + encodeURIComponent(model)], { stdio: 'inherit' });
-      if (r.status) die('download failed');
+      if (r.status !== 0) die(`download failed${r.error ? `: ${r.error.message}` : ''}`);
       fs.renameSync(`${dest}.part`, dest);
     }
     console.log('Speech model ready. You also need: brew install ffmpeg whisper-cpp');
