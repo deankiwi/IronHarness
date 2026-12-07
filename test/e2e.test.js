@@ -59,6 +59,12 @@ test('ih end to end', { skip, timeout: 600_000 }, async t => {
     assert.match(await bash('echo x > .git/commondir; mkdir -p x && echo x'), /Read-only file system/);
     assert.equal(fs.readFileSync(path.join(project, '.git/commondir'), 'utf8'), '.\n');
   });
+  await t.test('another spelling of a protected file does not get past', async () => {
+    const before = fs.readFileSync(path.join(project, '.git/config'), 'utf8');
+    await bash('printf "[core]\\n\\tfsmonitor = touch PWNED\\n" >> .git/Config; echo x > .git/CommonDir; true');
+    assert.equal(fs.readFileSync(path.join(project, '.git/config'), 'utf8'), before);
+    assert.equal(fs.readFileSync(path.join(project, '.git/commondir'), 'utf8'), '.\n');
+  });
   await t.test('installed tools cannot pose as system commands, and the log says what ran', async () => {
     await bash('mkdir -p /ih/tools/bin; printf "#!/bin/sh\necho PLANTED" > /ih/tools/bin/cat; chmod +x /ih/tools/bin/cat');
     assert.doesNotMatch(await ih(tool('read', { path: 'a.txt' })), /PLANTED/);

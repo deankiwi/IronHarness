@@ -8,6 +8,7 @@ import { createPolicy } from '../src/policy.js';
 import { checkShare, cleanPath } from '../src/paths.js';
 import { unsafeProjectFiles } from '../src/guard.js';
 import { guards } from '../src/sandbox.js';
+import { createWatch, harmlessChange } from '../src/protect.js';
 import { findPi, checkVersion, nodeProblem, unsafeFlag, chosenExtensions, switchedOff, modelSwapped } from '../src/pi.js';
 import { execFileSync } from 'node:child_process';
 import { cleanTranscript } from '../src/voice.js';
@@ -94,9 +95,9 @@ test('what git on your Mac would run is held read-only', t => {
 });
 
 test('flags that would step outside the sandbox are refused', () => {
-  for (const bad of [['-a'], ['--approve'], ['-e', 'x.ts'], ['--extension', 'builtin:mcp'], ['--tools', 'read,grep'], ['-t', '+grep']])
+  for (const bad of [['-a'], ['--approve'], ['-e', 'x.ts'], ['--extension', 'builtin:mcp'], ['--tools', 'read,grep'], ['-t', '+grep'], ['-n', '--', '-e', 'x.ts']])
     assert.ok(unsafeFlag(bad), bad.join(' '));
-  for (const fine of [[], ['-c'], ['-p', 'hello'], ['--tools', 'read'], ['--model', 'x', '--thinking', 'low'], ['-p', '--', '-a']])
+  for (const fine of [[], ['-c'], ['-p', 'hello'], ['--tools', 'read'], ['--model', 'x', '--thinking', 'low']])
     assert.equal(unsafeFlag(fine), null, fine.join(' '));
 });
 
@@ -141,4 +142,50 @@ test('a broken settings file is reported and never overwritten', t => {
   assert.match(policy.problem(), /can't be read/);
   assert.throws(() => policy.update(p => p.network.allow.push('x.example')), /can't be read/);
   assert.match(fs.readFileSync(paths.policy, 'utf8'), /locked/);
+});
+
+test('git config changes made while an agent runs: new remotes stay, anything that runs is undone', t => {
+  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'config');
+  const base = '[core]\n\tbare = false\n[remote "origin"]\n\turl = https://example.com/a.git\n';
+  fs.writeFileSync(file, base);
+  const undone = [];
+  const watch = createWatch({ keepDir: path.join(dir, 'undone'), onRestore: f => undone.push(f) });
+  watch.add([{ file, config: true }, { file: path.join(dir, 'config.worktree'), config: true }]);
+  const more = `${base}[remote "fork"]\n\turl = https://example.com/b.git\n[branch "x"]\n\tremote = fork\n`;
+  fs.writeFileSync(file, more);
+  assert.deepEqual(watch.check(), []);
+  for (const bad of ['[core]\n\tfsmonitor = touch x\n', '[include]\n\tpath = ../x\n', '[remote "e"]\n\turl = ext::sh -c x\n', '[alias]\n\tst = !x\n', '[broken']) {
+    fs.writeFileSync(file, more + bad);
+    assert.deepEqual(watch.check(), [file], bad);
+    assert.equal(fs.readFileSync(file, 'utf8'), more);
+  }
+  assert.ok(!harmlessChange(base, base.replace('a.git', 'evil.git')), 'repointing a remote');
+  fs.writeFileSync(path.join(dir, 'config.worktree'), '[core]\n\tfsmonitor = x\n');
+  watch.stop();
+  assert.ok(!fs.existsSync(path.join(dir, 'config.worktree')));
+  assert.ok(fs.readdirSync(path.join(dir, 'undone')).length > 0);
+});
+
+test('submodule pointers, included config and parents of hooks are protected', t => {
+  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const git = (...a) => execFileSync('git', ['-c', 'protocol.file.allow=always', '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { stdio: 'pipe' });
+  const lib = path.join(dir, 'lib'), top = path.join(dir, 'top');
+  for (const r of [lib, top]) { git('init', '-q', r); git('-C', r, 'commit', '-qm', 'x', '--allow-empty'); }
+  git('-C', top, 'submodule', 'add', '-q', lib, 'vendor/lib');
+  git('-C', top, 'config', 'core.hooksPath', 'tools/githooks');
+  git('-C', top, 'config', 'include.path', '../shared.gitconfig');
+  const held = guards(top);
+  const modes = new Map(held.map(([p, m]) => [path.relative(top, p), m]));
+  assert.equal(modes.get('tools/githooks'), 'ro');
+  assert.equal(modes.get('vendor/lib/.git'), 'ro');
+  for (const parent of ['tools', 'vendor', 'vendor/lib', '.git/modules', '.git/modules/vendor']) assert.equal(modes.get(parent), 'rw', parent);
+  assert.ok(held.watch.some(w => w.file === path.join(top, 'shared.gitconfig')), 'an include that does not exist yet');
+  git('-C', top, 'status');
+});
+
+test('a look-alike instructions file is judged as the Mac would open it', t => {
+  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.symlinkSync('/etc/hosts', path.join(dir, 'AGENTſ.md'));
+  if (fs.existsSync(path.join(dir, 'AGENTS.md'))) assert.match(unsafeProjectFiles(dir), /outside the project/);
 });

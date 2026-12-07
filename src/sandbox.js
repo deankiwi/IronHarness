@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { within } from './paths.js';
+import { createWatch } from './protect.js';
 
 const DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../docker');
 const DOCKER = process.env.IRONHARNESS_DOCKER || 'docker';
@@ -103,29 +104,71 @@ const TOOL_ENV = {
     `${TOOLS_DIR}/bin`, `${TOOLS_DIR}/npm/bin`, `${TOOLS_DIR}/py/bin`, `${TOOLS_DIR}/go/bin`, `${TOOLS_DIR}/cargo/bin`].join(':'),
 };
 
+const realStat = p => { try { return fs.realpathSync(p) === p ? fs.statSync(p) : null; } catch { return null; } };
+
+// `config --file` only reads that file; it runs nothing and follows no includes.
+function configValues(file, pattern) {
+  try {
+    return execFileSync('git', ['config', '--file', file, '--null', '--get-regexp', pattern], { stdio: ['ignore', 'pipe', 'ignore'] })
+      .toString().split('\0').filter(Boolean).map(item => item.slice(item.indexOf('\n') + 1));
+  } catch { return []; }
+}
+
 /**
  * Extra mounts that go on top of a writable folder, protecting what git would later run on your
- * Mac (hooks, and config such as core.fsmonitor). `.git` becomes a mount point of its own so it
- * can't be renamed out of the way and replaced.
+ * Mac (hooks, and config such as core.fsmonitor). Every folder on the way to something protected
+ * becomes a mount point too, so it can't be renamed out of the way and replaced.
+ * `.watch` lists the single files, which also need watching (see protect.js).
  */
 export function guards(dir) {
-  const out = [];
-  const real = p => { try { return fs.realpathSync(p) === p ? fs.statSync(p) : null; } catch { return null; } };
-  const gitDir = g => {
+  const modes = new Map();
+  const watch = [];
+  const pin = (p, mode) => {
+    for (let up = path.dirname(p); up !== dir && within(up, dir); up = path.dirname(up)) if (!modes.has(up) && realStat(up)) modes.set(up, 'rw');
+    if (p !== dir && realStat(p) && modes.get(p) !== 'ro') modes.set(p, mode);
+  };
+  // A file that must not change, whether or not it exists yet.
+  const hold = (file, { config = false } = {}) => {
+    if (!within(file, dir)) return;
+    if (realStat(file)?.isFile()) pin(file, 'ro');
+    watch.push({ file, config });
+  };
+  const holdFolder = folder => { if (within(folder, dir) && folder !== dir && realStat(folder)?.isDirectory()) pin(folder, 'ro'); };
+  // Files a config pulls in count as config.
+  const holdConfig = file => {
+    hold(file, { config: true });
+    for (const inc of configValues(file, '^include(if\\..*)?\\.path$')) if (!inc.startsWith('~')) hold(path.resolve(path.dirname(file), inc), { config: true });
+  };
+
+  const gitDir = (g, workTree) => {
     // git follows a `commondir` file to a different config (and so to commands it will run). A main
     // git dir has none, so give it one that points at itself and hold it read-only.
     try { fs.writeFileSync(path.join(g, 'commondir'), '.\n', { flag: 'wx' }); } catch { /* already there */ }
     const hooks = path.join(g, 'hooks');
     try { fs.mkdirSync(hooks); } catch { /* already there */ }
-    for (const p of [hooks, path.join(g, 'commondir'), path.join(g, 'config'), path.join(g, 'config.worktree')]) if (real(p)) out.push([p, 'ro']);
+    holdFolder(hooks);
+    hold(path.join(g, 'commondir'));
+    holdConfig(path.join(g, 'config'));
+    holdConfig(path.join(g, 'config.worktree'));
+    // A hooks folder kept among your files (husky and friends). Made if missing, so it can't be
+    // filled in later.
+    for (const set of workTree ? configValues(path.join(g, 'config'), '^core\\.hookspath$') : []) {
+      let own = path.resolve(workTree, set);
+      // husky's .husky/_ only forwards to the scripts one level up.
+      if (path.basename(own) === '_') own = path.dirname(own);
+      if (!set || own === workTree || !within(own, workTree)) continue;
+      try { fs.mkdirSync(own, { recursive: true }); } catch { /* a file is there */ }
+      holdFolder(own);
+    }
     // Linked worktrees have pointer files of their own.
     let trees = [];
     try { trees = fs.readdirSync(path.join(g, 'worktrees')); } catch { /* none */ }
     for (const n of trees) {
       const tree = path.join(g, 'worktrees', n);
-      if (!real(tree)?.isDirectory()) continue;
-      out.push([tree, 'rw']);
-      for (const f of ['commondir', 'gitdir', 'config.worktree']) if (real(path.join(tree, f))) out.push([path.join(tree, f), 'ro']);
+      if (!realStat(tree)?.isDirectory()) continue;
+      pin(tree, 'rw');
+      for (const f of ['commondir', 'gitdir']) if (realStat(path.join(tree, f))) hold(path.join(tree, f));
+      holdConfig(path.join(tree, 'config.worktree'));
     }
     // Submodules keep their own git dirs (possibly nested by name) under modules/.
     const walk = (d, depth) => {
@@ -133,39 +176,30 @@ export function guards(dir) {
       try { names = fs.readdirSync(d); } catch { return; }
       for (const n of names) {
         const sub = path.join(d, n);
-        if (!real(sub)?.isDirectory()) continue;
-        if (real(path.join(sub, 'HEAD'))) { out.push([sub, 'rw']); gitDir(sub); } else if (depth < 3) walk(sub, depth + 1);
+        if (!realStat(sub)?.isDirectory()) continue;
+        if (!realStat(path.join(sub, 'HEAD'))) { if (depth < 3) walk(sub, depth + 1); continue; }
+        pin(sub, 'rw');
+        // Where it is checked out, and the pointer file there that leads back here.
+        const [at] = configValues(path.join(sub, 'config'), '^core\\.worktree$');
+        const checkout = at ? path.resolve(sub, at) : null;
+        if (checkout && realStat(path.join(checkout, '.git'))?.isFile()) hold(path.join(checkout, '.git'));
+        gitDir(sub, checkout);
       }
     };
     walk(path.join(g, 'modules'), 0);
   };
-  const dotGit = path.join(dir, '.git');
-  const st = real(dotGit);
-  if (st?.isDirectory()) {
-    out.push([dotGit, 'rw']); gitDir(dotGit);
-    const hooks = customHooks(dir);
-    if (hooks && real(hooks)?.isDirectory()) out.push([hooks, 'ro']);
-  }
-  else if (st?.isFile()) out.push([dotGit, 'ro']); // a worktree's pointer: don't let it be repointed
-  else if (real(path.join(dir, 'HEAD')) && real(path.join(dir, 'objects'))) gitDir(dir); // the folder is a git dir itself
-  return out;
-}
 
-/** The repository's own hooks folder, if it keeps one among your files (husky and friends). */
-function customHooks(dir) {
-  let set;
-  // `config --file` only reads that file; it runs nothing and follows no includes.
-  try { set = execFileSync('git', ['config', '--file', path.join(dir, '.git/config'), '--get', 'core.hooksPath'], { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim(); }
-  catch { return null; }
-  if (!set) return null;
-  let hooks = path.resolve(dir, set);
-  // husky's .husky/_ only forwards to the scripts one level up.
-  if (path.basename(hooks) === '_') hooks = path.dirname(hooks);
-  return hooks !== dir && within(hooks, dir) ? hooks : null;
+  const dotGit = path.join(dir, '.git');
+  const st = realStat(dotGit);
+  if (st?.isDirectory()) { pin(dotGit, 'rw'); gitDir(dotGit, dir); }
+  else if (st?.isFile()) hold(dotGit); // a worktree's pointer: don't let it be repointed
+  else if (realStat(path.join(dir, 'HEAD')) && realStat(path.join(dir, 'objects'))) gitDir(dir, null); // the folder is a git dir itself
+  return Object.assign([...modes], { watch });
 }
 
 /** One session's sandbox. `mounts` are host paths that appear at the same path inside. */
-export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag() }) {
+export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag(), keepDir, onRestore }) {
+  const watch = createWatch({ keepDir, onRestore });
   const id = crypto.randomBytes(3).toString('hex');
   const name = `ih-box-${id}`, gateName = `ih-gate-${id}`, network = `ih-net-${id}`;
   const mounts = new Map(); // host path -> 'ro' | 'rw'
@@ -187,7 +221,10 @@ export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag(
     // Parents before children, so a narrower mount lands on top of a wider one.
     for (const [p, mode] of [...mounts].sort((a, b) => a[0].length - b[0].length)) {
       vols.push('-v', `${p}:${p}${mode === 'ro' ? ':ro' : ''}`);
-      if (mode === 'rw') for (const [g, m] of guards(p)) if (!mounts.has(g)) vols.push('-v', `${g}:${g}${m === 'ro' ? ':ro' : ''}`);
+      if (mode !== 'rw') continue;
+      const held = guards(p);
+      watch.add(held.watch);
+      for (const [g, m] of held) if (!mounts.has(g)) vols.push('-v', `${g}:${g}${m === 'ro' ? ':ro' : ''}`);
     }
     return ['--label', 'ironharness=box', '--hostname', 'ironharness', '--network', network, '--add-host', 'host.docker.internal:127.0.0.1', '--user', '1000:1000', ...HARDEN,
       '--tmpfs', '/tmp:rw,exec,nosuid,nodev,size=1g,mode=1777', '--tmpfs', '/home/node:rw,exec,nosuid,nodev,size=512m,uid=1000,gid=1000,mode=0755',
@@ -270,7 +307,10 @@ export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag(
     if (signal?.aborted) throw new Error('aborted');
     active++;
     try { return await fn(`${name}-${generation}`); }
-    finally { if (--active === 0) { idle.forEach(r => r()); idle = []; } }
+    finally {
+      watch.check(); // before anything on your Mac has long to notice
+      if (--active === 0) { idle.forEach(r => r()); idle = []; }
+    }
   }
 
   return {
@@ -333,6 +373,7 @@ export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag(
     async stop() {
       const g = gate; gate = null; target = null;
       await removeBox();
+      watch.stop();
       if (g) await docker(['rm', '-f', gateName]).catch(() => {});
       await docker(['network', 'rm', network]).catch(() => {});
     },

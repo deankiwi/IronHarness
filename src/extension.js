@@ -40,7 +40,7 @@ Your tools (bash, read, write, edit) run inside a Linux container on the user's 
   localhost:<port> as normal. To reach any other service there (database, dev server…), run
   "ih-forward <port>" once: it asks the user if needed, then localhost:<port> is that service. Give that
   command no short timeout, because it waits for their answer.
-- git hooks and .git/config are read-only (so e.g. "git remote add" and "git push -u" fail). There is no apt or sudo; install tools with npm install -g,
+- git hooks (also a core.hooksPath folder such as .husky) and .git/config are read-only (so e.g. "git remote add" and "git push -u" fail). There is no apt or sudo; install tools with npm install -g,
   pip install --user, uv tool install, go install or cargo install (they persist between sessions).
 - If something is refused, do not look for another route. Say what you needed and why, and let the user decide.
 - Do not send the user's files or code anywhere unless they asked for exactly that.
@@ -68,7 +68,14 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
   const policy = createPolicy(paths, { agent: crypto.randomBytes(3).toString('hex'), project });
   const token = crypto.randomBytes(24).toString('hex');
   const proxy = createProxy({ store: policy, auth: token, settings: network });
-  const sandbox = createSandbox({ toolsDir: toolsFor(paths, project), limits: policy.get().limits, env });
+  const sandbox = createSandbox({ toolsDir: toolsFor(paths, project), limits: policy.get().limits, env,
+    keepDir: path.join(paths.home, 'undone'),
+    onRestore: (file, copy) => {
+      policy.log({ type: 'restored', path: file, copy });
+      const text = `IronHarness put ${clean(file)} back: it changed while the agent was running, in a way that can make your Mac run commands.` +
+        (copy ? ` The changed version is in ${clean(copy)}.` : '');
+      ui ? ui.ui.notify(text, 'warning') : console.error(`ironharness: ${text}`);
+    } });
   const voice = createVoice({ config: () => policy.get().voice, modelsDir: paths.models });
 
   // Survives /new, /resume and /reload: one sandbox for as long as pi is open.

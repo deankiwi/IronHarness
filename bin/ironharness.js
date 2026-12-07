@@ -110,13 +110,15 @@ function networkFlags(args) {
 
 async function run(args) {
   // Signing in is pi's own business and needs no sandbox.
-  if (args[0] === 'auth') {
+  // (A folder of that name still opens as a folder.)
+  const isFolder = a => !!a && fs.existsSync(a) && fs.statSync(a).isDirectory();
+  if (args[0] === 'auth' && (args.length > 1 || !isFolder('auth'))) {
     const { piSdk, setupCli } = await loadPi();
     setupCli();
     return piSdk.main(args);
   }
   // Anything else after our flags would be sent to the model as a question.
-  if (['install', 'uninstall', 'update', 'list', 'config', 'mcp'].includes(args[0])) die(`that is a pi command: run \`pi ${args.join(' ')}\` instead. (Plugins are off inside ih; see "Plugins" in the README.)`);
+  if (['install', 'uninstall', 'update', 'list', 'config', 'mcp'].includes(args[0]) && !isFolder(args[0])) die(`that is a pi command: run \`pi ${args.join(' ')}\` instead. (Plugins are off inside ih; see "Plugins" in the README.)`);
   const network = networkFlags(args);
   const unsafeArg = unsafeFlag(args);
   if (unsafeArg) die(unsafeArg);

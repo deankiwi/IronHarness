@@ -48,7 +48,8 @@ export function nodeProblem(version = process.versions.node) {
 
 /** Your flags go to pi, except the ones that would run things on your Mac outside the sandbox. */
 export function unsafeFlag(args) {
-  for (let i = 0; i < args.length && args[i] !== '--'; i++) {
+  // Everything is checked, even after "--": pi can take that as another flag's value and carry on.
+  for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === '-a' || a === '--approve') return `${a} would trust this folder's .pi settings, which the agent can write and which can run commands on your Mac.`;
     if (a === '-e' || a === '--extension') return `${a} would run an extension on your Mac, outside the sandbox. To load one you trust, see "Plugins" in the README.`;

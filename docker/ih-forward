@@ -3,13 +3,15 @@
 // localhost:<local-port> in this sandbox, for programs that don't speak HTTP (databases, redis…).
 // It first asks for the port (the user may be asked, and this waits for them), then leaves a small
 // forwarder running and returns. Every connection still goes through IronHarness's proxy.
+const fs = require('node:fs');
 const net = require('node:net');
 const { spawn } = require('node:child_process');
 
 const args = process.argv.slice(2);
 const listenOnly = args[0] === '--listen' && args.shift();
 const [port, local = port] = args.map(Number);
-if (!port) { console.error('usage: ih-forward <port> [local-port]'); process.exit(2); }
+const valid = n => Number.isInteger(n) && n > 0 && n < 65536;
+if (!valid(port) || !valid(local)) { console.error('usage: ih-forward <port> [local-port]'); process.exit(2); }
 const proxy = new URL(process.env.HTTPS_PROXY);
 const auth = Buffer.from(`${proxy.username}:${proxy.password}`).toString('base64');
 
@@ -52,6 +54,17 @@ function listen() {
     });
 }
 
+/** The port on the user's computer that a forwarder on `local` leads to, or null. */
+function forwarderFor(local) {
+  for (const pid of fs.readdirSync('/proc').filter(n => /^\d+$/.test(n))) {
+    let argv;
+    try { argv = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').filter(Boolean); } catch { continue; }
+    const at = argv.indexOf('--listen');
+    if (at > 0 && argv[at - 1].endsWith('ih-forward') && Number(argv[at + 2] ?? argv[at + 1]) === local) return Number(argv[at + 1]);
+  }
+  return null;
+}
+
 // Start the forwarder in the background and return once it is listening (or already there).
 function background() {
   const child = spawn(process.execPath, [__filename, '--listen', String(port), ...(local === port ? [] : [String(local)])], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -59,9 +72,11 @@ function background() {
   const finish = (code, text) => { console[code ? 'error' : 'log'](text); process.exit(code); };
   child.stdout.once('data', () => finish(0, `ih-forward: ${here}`));
   child.stderr.on('data', d => { out += d; });
-  child.on('exit', () => /EADDRINUSE/.test(out)
-    ? finish(0, `ih-forward: localhost:${local} is already in use (an opened port is forwarded automatically)`)
-    : finish(1, out.trim()));
+  child.on('exit', () => {
+    if (!/EADDRINUSE/.test(out)) return finish(1, out.trim());
+    if (forwarderFor(local) === port) return finish(0, `ih-forward: ${here} (it already was)`);
+    finish(1, `ih-forward: localhost:${local} is taken by something else in this sandbox. Use another local port: ih-forward ${port} <local-port>`);
+  });
 }
 
 if (listenOnly) listen();

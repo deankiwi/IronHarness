@@ -156,8 +156,13 @@ Docker:    sandbox ── internal network ── gate
 - The sandbox is non-root, all capabilities dropped, read-only root, no network of its own, memory/CPU/pid limits.
 - Your project is bind-mounted at its real path, so pasted paths work. Git hooks and config are read-only, so
   commits and branches work but `git remote add` and `git push -u` don't (do those yourself). A hooks folder set
-  with `core.hooksPath` (husky) is read-only too. IronHarness adds a harmless `.git/commondir` file so git can't
-  be redirected to another config.
+  with `core.hooksPath` (husky) is read-only too, so switching to a branch with different hooks from inside the
+  sandbox leaves the old ones in place. IronHarness adds a harmless `.git/commondir` file so git can't be redirected
+  to another config.
+- The Mac ignores letter case, which lets the sandbox write to a protected *file* under another spelling. Those
+  files are also watched and put back within a fraction of a second, with a copy in `~/.ironharness/undone`. Adding
+  a new remote or branch tracking from another terminal is left alone; other edits to git config while an agent is
+  running are undone too (make them after quitting).
 - Tools it installs (`npm -g`, `pip --user`, `uv tool`, `go`/`cargo install`) persist per project in
   `~/.ironharness/tools/projects/`.
 - The only tools are `read`, `write`, `edit`, `bash` and `request_access`. Anything else is refused.
@@ -170,15 +175,19 @@ Docker:    sandbox ── internal network ── gate
 ## Limits (honest)
 
 - This guards against an eager agent making mistakes, not a determined attacker. A security review in this
-  repository's history found real ways out that are now fixed; assume there are more.
+  repository's history found real ways out that are now fixed; assume there are more. In particular the git
+  protection is a patchwork (above): for work where running agent-written code on your Mac would be serious, give the
+  agent a fresh clone and bring changes back by reviewing a diff.
 - A site you allow can be sent anything the agent can read, up to the upload limit. The limit counts bytes per host
   name and per session, so it slows bulk copying and does not stop a leaked key or a short file.
 - `--net open` includes other devices on your local network.
 - pi itself runs on your Mac. The model can only act through the sandboxed tools, but that rests on pi behaving.
 - The agent can change anything in the project, including things your Mac or editor later runs by itself:
   `package.json` scripts, `Makefile`, `.vscode/tasks.json`, other tools' config. Review before running or opening.
-- The git protection covers the repository (and submodules) you start in. A repository the agent creates, or one
-  nested in a subfolder, isn't covered.
+- The git protection covers the repository (and submodules) you start in, as they are when `ih` starts. A
+  repository the agent creates, or one nested in a subfolder, isn't covered, and if the agent adds one to your index
+  as a submodule, `git status` at the top will run its config too. Check `git status` output for new nested
+  repositories before relying on it, or work from a fresh clone.
 - Sites are filtered by host name; TLS isn't inspected. The upload limit is a tripwire, not a guarantee.
 - What the model reads goes to your model provider.
 - Sharing something new restarts the sandbox: background processes stop and `/tmp` is emptied.
