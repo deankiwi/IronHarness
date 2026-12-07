@@ -10,7 +10,23 @@ import { makeClient, RpcError } from './upstream.js';
 const SUPPORTED = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const SEP = '__';
 
-export function create({ store, paths }) {
+const BUILTIN = 'ironharness';
+const builtinTools = () => [
+  { name: `${BUILTIN}${SEP}request_access`,
+    description: 'Ask the user for access to a file or folder on their computer that is outside /workspace. ' +
+      'You cannot see their files unless they approve. Pass the full path exactly as the user gave it (~/ is fine). ' +
+      'Read-only is the default; ask for "rw" only if you must change it. If approved you get the path under /mnt where the files now appear. ' +
+      'If this returns pending, tell the user to approve the request in the IronHarness window, then call it again.',
+    inputSchema: { type: 'object', properties: {
+      path: { type: 'string', description: 'Absolute path on the user\'s computer, e.g. /Users/sam/Documents/report.pdf or ~/notes' },
+      mode: { type: 'string', enum: ['ro', 'rw'], description: 'ro = read only (default), rw = read and write' },
+      reason: { type: 'string', description: 'One short sentence on why you need it; shown to the user.' } }, required: ['path'] } },
+  { name: `${BUILTIN}${SEP}list_access`,
+    description: 'List the folders and files the user has currently shared with you, and where they appear under /mnt.',
+    inputSchema: { type: 'object', properties: {} } },
+];
+
+export function create({ store, paths, files = null }) {
   const upstreams = new Map(); // name -> { key, client, tools, status, error, ready }
   const sessions = new Set();
   const streams = new Set();   // open GET SSE responses
@@ -160,25 +176,43 @@ export function create({ store, paths }) {
         ctx.sessionId = crypto.randomUUID();
         sessions.add(ctx.sessionId);
         return { protocolVersion: v, capabilities: { tools: { listChanged: true } },
-                 serverInfo: { name: 'pi-cage', version: '0.1.0' },
-                 instructions: 'Host tools exposed by pi-cage. The user decides which tools are enabled; calls to disabled tools are refused.' };
+                 serverInfo: { name: 'ironharness', version: '0.2.0' },
+                 instructions: 'Host tools exposed by IronHarness. The user decides which tools are enabled; calls to disabled tools are refused.' };
       }
       case 'ping': return {};
       case 'tools/list':
-        return { tools: [...exposed()].map(([name, e]) => ({
+        return { tools: [...(files ? builtinTools() : []), ...[...exposed()].map(([name, e]) => ({
           ...e.tool, name, description: `[${e.server}] ${e.tool.description || ''}`.trim(),
-        })) };
+        }))] };
       case 'tools/call': return callTool(p);
       default: throw new RpcError(-32601, `Method not found: ${m.method}`);
     }
   }
 
+  const text = (t, isError = false) => ({ isError, content: [{ type: 'text', text: t }] });
+
+  async function callBuiltin(name, args) {
+    if (name === `${BUILTIN}${SEP}list_access`) {
+      const g = files.list().filter(x => x.mode !== 'off');
+      return text(g.length ? g.map(x => `${x.agent_path}  (${x.mode === 'rw' ? 'read/write' : 'read-only'}; your host path ${x.host_path})`).join('\n')
+                           : 'Nothing outside /workspace is shared right now.');
+    }
+    if (name === `${BUILTIN}${SEP}request_access`) {
+      const r = await files.request({ path: args.path, mode: args.mode, reason: args.reason });
+      store.log({ type: 'mcp', action: 'call', server: BUILTIN, tool: 'request_access', allowed: true, ok: !!r.granted, path: args.path });
+      if (r.granted) return text(`Access granted (${r.mode === 'rw' ? 'read/write' : 'read-only'}). It is available at: ${r.path}`);
+      return text(r.reason, !r.pending);
+    }
+    throw new RpcError(-32602, `Unknown tool ${name}`);
+  }
+
   async function callTool(p) {
     const name = String(p.name || '');
+    if (files && name.startsWith(BUILTIN + SEP)) return callBuiltin(name, p.arguments || {});
     const e = exposed().get(name);
     if (!e) {
       store.log({ type: 'mcp', action: 'call', tool: name, allowed: false });
-      throw new RpcError(-32602, `Tool ${name} is not enabled in pi-cage (the user controls this on the host).`);
+      throw new RpcError(-32602, `Tool ${name} is not enabled in IronHarness (the user controls this on the host). That is deliberate: do not look for another way to do the same thing. Tell the user what you needed and let them decide.`);
     }
     const t0 = Date.now();
     try {
@@ -225,7 +259,7 @@ export function create({ store, paths }) {
     const sid = req.headers['mcp-session-id'];
     if (sid && !sessions.has(sid)) return send(res, 404, null);
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
-    res.write(': pi-cage\n\n');
+    res.write(': ironharness\n\n');
     streams.add(res);
     res.on('close', () => streams.delete(res));
   }

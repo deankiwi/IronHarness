@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events';
 import readline from 'node:readline';
 
 export const PROTOCOL_VERSION = '2025-06-18';
-const CLIENT_INFO = { name: 'pi-cage-gateway', version: '0.1.0' };
+const CLIENT_INFO = { name: 'ironharness-gateway', version: '0.1.0' };
 
 export class RpcError extends Error {
   constructor(code, message, data) { super(message); this.code = code; this.data = data; }
@@ -36,7 +36,7 @@ class Base extends EventEmitter {
   answerServerRequest(m) {
     if (m.method === 'ping') return { result: {} };
     if (m.method === 'roots/list') return { result: { roots: [] } };
-    return { error: { code: -32601, message: `pi-cage gateway does not support ${m.method}` } };
+    return { error: { code: -32601, message: `IronHarness gateway does not support ${m.method}` } };
   }
   dispatch(m) {
     if (m.method && m.id !== undefined) return this.reply(m.id, this.answerServerRequest(m));

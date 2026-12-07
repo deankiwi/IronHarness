@@ -1,94 +1,72 @@
-# pi-cage
+# IronHarness
 
-Run the [pi coding agent](https://github.com/earendil-works/pi) in a bubblewrap sandbox on Linux,
-with the host in charge of everything the agent can reach:
+Run an AI coding agent ([pi](https://github.com/earendil-works/pi)) in a Docker box where **you** decide what it can see,
+who it can talk to, and what can leave. Built for the case where the agent isn't malicious, just
+eager: it shouldn't leak your data by accident or route around a block when it's stuck.
 
-- **Network**: no network inside, only a socket to a host proxy. Unknown hosts wait for your
-  approval in the web UI (allow always, allow 1h, or deny). There's also a kill switch.
-- **Files**: the agent sees `/workspace` plus the host dirs you share at `/mnt/<name>`, each
-  `ro`, `rw` or `off`. Changes apply live to running sandboxes.
-- **MCP tools**: a host gateway that exposes only the servers and tools you enable.
-- **Model**: a fake scripted model (`cage-mock`) for now, served host-side.
-- **Web UI**: phone-friendly, token-protected, with an audit log.
-
-## Quick start
+## Try it (macOS, needs Docker or OrbStack)
 
 ```sh
-sudo apt install bubblewrap socat        # once
-cd ~/pi-cage && npm link                 # puts `cage` on PATH (or use ./bin/cage.js)
-cage up -d                               # start the daemon, prints the UI link + token
-cage run                                 # pi in the sandbox (installs pi into vendor/ first time)
-cage down
+npm link                    # optional: puts `ironharness` and `ih` on your PATH (or use node bin/ironharness.js)
+ih start                    # background service + opens the control panel
+ih run                      # the agent, in the box (first run builds the image)
+ih run ~/projects/foo       # same, with that folder as its workspace (default: the current folder)
 ```
 
-## CLI cheatsheet
+The model is a **fake** until you connect one: `ih model use anthropic claude-sonnet-5-5 && ih model key anthropic`
+(also `openai`, `openrouter`, `ollama`, `custom`). Keys go in the macOS Keychain; the agent never sees them.
+
+**Same folder, same paths.** Your project appears in the box at its real path (`/Users/you/proj`), so a path you
+paste or drag into the prompt means the same file to you and the agent. Pi's sessions are filed by that path
+under `~/.ironharness/pi-agent`. `ih run` starts a new session; type `/resume` in pi (or `ih run -- --resume`) to go back to an earlier one, `ih run -- -c` for the last.
+
+**Tools stay installed.** The image ships git, rg, fd, python3/pip/uv, node/pnpm/tsc, gcc/make/cmake, sqlite3, jq and more.
+Anything else the agent installs for itself (`npm -g`, `pip --user`, `uv tool`, `go/cargo install`) goes to
+`~/.ironharness/tools` and is kept for next time. Downloads still go through the proxy, so you approve the registry once.
+
+**Voice, inside pi.** `ih voice on`, then in pi press `ctrl+n` to start dictating and again to stop (or type `/voice`).
+Words appear in the status bar as you speak; the final transcript is pasted into the prompt for you to check and send.
+The mic is recorded on your Mac (needs `ffmpeg`: `brew install ffmpeg`), never in the box; the agent only gets the text you send.
+Transcription is OpenRouter whisper by default (`ih model key openrouter`), or OpenAI / any OpenAI-compatible server, or a
+**local command** (e.g. `whisper-cli -m model.bin -nt -f {wav}`) so audio never leaves the Mac. Set it in the control panel's Voice tab.
+It is off until you turn it on; recordings stop after 3 minutes and are logged under Activity.
+
+## What you control
 
 | | |
 |---|---|
-| `cage up [-d] [--lan] [--port N]` | start the daemon (`-d`: background, logs to `run/host.log`) |
-| `cage down` / `cage status` / `cage ui` | stop / summary / print UI URL + token |
-| `cage run [-- pi args]` | run pi, e.g. `cage run -- -c` to continue, `cage run -- -p "hi" </dev/null` |
-| `cage allow <host> [--temp 60]` / `cage deny <host>` | network lists (`*.example.com` works) |
-| `cage net on\|off` | network kill switch (cuts live connections too) |
-| `cage mount <path> [--name n] [--ro\|--rw]` | share a dir at `/mnt/<name>` |
-| `cage mount --name n --rw` | change an existing share's mode live |
-| `cage unmount <name>` | remove a share |
-| `cage mcp add <name> -- <cmd...>` | add a stdio MCP server (starts disabled) |
-| `cage mcp enable\|disable <name> [tool]` | toggle a server, or one of its tools |
+| **Files** | The agent sees `/workspace` only. Share more with `ih share <path> [--rw]`, by dropping a path in the control panel, or by telling the agent about a file: it asks, you click Allow. Switch a share Off/Read/Read+Write live. |
+| **Network** | No network in the container. Everything goes through a proxy on your Mac: unknown hosts wait for your click. Paste/file-drop sites are blocked by default. |
+| **Data out** | Per-host upload limit (default 512 KB / 10 min). Passing it cuts the connection and raises an alert. |
+| **Tools (MCP)** | Servers and individual tools are off until you switch them on. |
+| **Model** | Pinned to the one you chose; key stays on the host. |
+| **Panic** | `ih panic` or the red button: network off, all shares off, agent stopped. |
 
-Try the demo MCP server: `cage mcp add demo -- node examples/demo-mcp-server.js`,
-`cage mcp enable demo`, `cage mcp enable demo echo`.
+## Guardrails against accidents
 
-State lives in `$PI_CAGE_HOME` (default `~/.local/share/pi-cage`): `policy.json`, `log.jsonl`,
-`ui-token`, `workspace/`, `pi-agent/` (pi's config and sessions).
+- Every refusal the agent sees says the block is deliberate, to stop, and to ask you. It gets firmer after repeated blocks,
+  and repeated blocks raise an alert in the panel.
+- The agent's system notes tell it not to look for side doors, not to upload your files, and to avoid destructive commands.
+- Shares are **copies**. Read-only copies are re-copied from your file if the agent touches them. Read-write shares sync both ways;
+  before the agent overwrites one of your files the old version is saved (`~/.ironharness/backups`), deletions go to
+  `~/.ironharness/trash`, and edit conflicts keep your version (`conflicts/`).
+- Secrets (`.env`, `*.pem`, `id_rsa`, …), `node_modules` and symlinks are never copied from shared folders; `~/.ssh`, Keychains, browser profiles etc. can't be shared at all.
 
-**From your phone**: `cage up -d --lan` binds the UI on all interfaces and prints LAN links
-(IP and `<hostname>.local`). It still needs the token. It's plain HTTP, so only use it on a
-network you trust (or over Tailscale).
+## How it works
 
-## Security model
+```
+agent container ──(ih-net: no route out)──> gate container ──> host proxy ──> internet (if you allow)
+      │                                                          ├── MCP gateway (tools, request_access)
+      └── /workspace, /mnt (copies of shares)                    ├── model gateway (adds API key)
+                                                                  └── control panel + audit log
+```
 
-- The sandbox (`bwrap --unshare-all`) has loopback only. A socat bridge inside forwards
-  `127.0.0.1:3128` to the host proxy's unix socket; that socket's directory is the only host
-  socket mounted. The proxy resolves DNS host-side and decides per host.
-- Host home is never mounted. `/usr` is read-only; `/home/agent` and `/tmp` are throwaway.
-- Policy lives only on the host (proxy, MCP gateway, mounts manager). The agent can edit its own
-  `pi-agent/` config, but `cage run` regenerates it on every launch and nothing there grants access.
-- New user namespaces are disabled inside. A seccomp filter blocks `TIOCSTI`/`TIOCLINUX` (keystroke
-  injection into your terminal), which is why interactive runs can keep the controlling terminal and pi's
-  TUI works properly. If no filter is available for your CPU it falls back to `--new-session` and warns.
-- The UI listens on 127.0.0.1 by default and checks a token, Host and Origin.
-- Everything is logged to `log.jsonl` (network decisions, MCP calls, mount changes).
+Container: non-root, all capabilities dropped, read-only root, no-new-privileges, memory/CPU/pid limits.
+Data lives in `~/.ironharness` (`IRONHARNESS_HOME` to change). `ih doctor` checks the setup, `ih logs -f` tails the audit log.
 
-### Limits
+## Limits (honest)
 
-- **Open files survive a mode flip.** Switching `rw` → `ro` or removing a share doesn't revoke
-  file descriptors the agent already holds.
-- **Hostname-level filtering only.** Once a host is allowed the agent can send it anything; there's
-  no TLS inspection or URL/path rules. Allowing a big shared host (a CDN, `github.com`) allows all of it.
-- Only ports 80 and 443 by default (`policy.json` → `network.ports`).
-- **Needs** Linux with unprivileged user namespaces, `bubblewrap` and `socat` (`sudo apt install
-  bubblewrap socat`), python3, and node ≥ 22.19.
-- **Mac**: not supported natively. The plan is to run pi-cage inside a small Lima VM.
-- Resource limits (`launch({ limits })` via `systemd-run --user --scope`) exist but `cage run` doesn't
-  turn them on yet.
-
-## Swapping the mock model for a real provider
-
-pi talks to `http://model.cage.internal/v1` (OpenAI-compatible), which the proxy routes to
-`src/model/` on the host. To use a real model:
-
-1. **Recommended:** turn `src/model/index.js` into a forwarder. Keep the same socket, forward
-   `/v1/chat/completions` to the provider (e.g. OpenRouter), and add the API key **host-side**
-   from a file outside `PI_CAGE_HOME`. The key never enters the sandbox, and the agent doesn't
-   need network access to the provider. Change the model id/name in `src/pi/config.js`.
-2. Quick and less safe: in `src/pi/config.js`, point `baseUrl` at the provider, put the key in
-   `apiKey`, and `cage allow <provider host>`. The agent can then read the key from `pi-agent/`
-   and use it however it likes.
-
-## Development
-
-`npm test` runs everything, including `test/e2e.test.js`, which starts the daemon, runs real pi in
-the sandbox against the scripted model, approves a pending host, toggles an MCP tool, flips a share
-ro → rw live and resumes a session. Tests use a temp `PI_CAGE_HOME`. Design notes are in
-`docs/ARCHITECTURE.md` and `docs/research/`.
+- Filtering is by host name; TLS isn't inspected, so once a host is allowed the agent can send it anything up to the upload limit.
+- The upload limit is a tripwire, not a guarantee. Allow broad hosts sparingly.
+- Model traffic goes through the model gateway, not the network policy, so your prompts and shared file contents go to the provider you chose.
+- This is experimental. The old test suite (`tests-old/`) targeted the previous bubblewrap version and hasn't been ported yet.

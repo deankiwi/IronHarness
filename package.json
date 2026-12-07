@@ -1,8 +1,16 @@
 {
-  "name": "pi-cage",
-  "version": "0.1.0",
+  "name": "ironharness",
+  "version": "0.2.0",
   "type": "module",
-  "bin": { "cage": "bin/cage.js" },
-  "scripts": { "test": "node --test test/*.test.js" },
-  "engines": { "node": ">=22.19" }
+  "bin": {
+    "ironharness": "bin/ironharness.js",
+    "ih": "bin/ironharness.js"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=22.19"
+  },
+  "description": "Run an AI coding agent in a Docker box you control: files, network, tools and data leaving."
 }

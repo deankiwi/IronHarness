@@ -3,51 +3,177 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>pi-cage</title>
-<style>
-  :root { --bg:#111; --card:#1c1c1e; --fg:#eee; --mut:#999; --ok:#2e7d32; --bad:#c62828; --warn:#f9a825; --acc:#1e88e5; }
-  @media (prefers-color-scheme: light) { :root { --bg:#f2f2f7; --card:#fff; --fg:#111; --mut:#666; } }
-  * { box-sizing: border-box; }
-  body { margin:0; font:16px/1.4 system-ui, sans-serif; background:var(--bg); color:var(--fg); padding:12px; max-width:640px; margin-inline:auto; }
-  h1 { font-size:20px; margin:4px 0 12px; } h2 { font-size:15px; text-transform:uppercase; color:var(--mut); margin:0 0 8px; letter-spacing:.04em; }
-  section { background:var(--card); border-radius:14px; padding:14px; margin-bottom:12px; }
-  button { font:inherit; border:0; border-radius:10px; padding:10px 14px; background:var(--acc); color:#fff; min-height:44px; }
-  button.ok { background:var(--ok); } button.bad { background:var(--bad); } button.ghost { background:transparent; color:var(--mut); padding:6px 10px; min-height:0; }
-  input, select { font:inherit; padding:10px; border-radius:10px; border:1px solid #555; background:transparent; color:inherit; min-height:44px; }
-  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; } .grow { flex:1; min-width:0; }
-  ul { list-style:none; margin:0; padding:0; } li { display:flex; align-items:center; gap:8px; padding:6px 0; border-bottom:1px solid #8883; word-break:break-all; }
-  li:last-child { border-bottom:0; } .mut { color:var(--mut); font-size:13px; }
-  #net { width:100%; font-size:22px; padding:18px; border-radius:16px; }
-  #net.on { background:var(--ok); } #net.off { background:var(--bad); }
-  .pending { border:2px solid var(--warn); } .pending b { font-size:18px; }
-  .sw { appearance:none; width:46px; height:28px; min-height:0; padding:0; border-radius:14px; background:#666; position:relative; border:0; flex:none; }
-  .sw:checked { background:var(--ok); } .sw::after { content:""; position:absolute; top:3px; left:3px; width:22px; height:22px; border-radius:50%; background:#fff; transition:left .15s; }
-  .sw:checked::after { left:21px; }
-  #log { font:12px/1.35 ui-monospace, monospace; max-height:40vh; overflow:auto; }
-  #log div { padding:2px 0; border-bottom:1px solid #8882; }
-  .allow { color:#66bb6a; } .deny { color:#ef5350; } .pend { color:var(--warn); }
-  #err { position:fixed; bottom:12px; left:12px; right:12px; background:var(--bad); color:#fff; padding:10px; border-radius:10px; display:none; }
-</style>
+<title>IronHarness</title>
+<link rel="icon" href="/favicon.svg">
+<link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<h1>pi-cage</h1>
-<section><button id="net">Network …</button>
-  <label class="row" style="margin-top:10px"><input type="checkbox" class="sw" id="lan"> <span>Allow LAN / localhost by default</span></label>
-</section>
-<div id="pending"></div>
-<section><h2>Allowed</h2><ul id="allow"></ul>
-  <form class="row" data-list="allow"><input class="grow" name="host" placeholder="host or *.example.com" autocapitalize="off"><button>Add</button></form></section>
-<section><h2>Temporary</h2><ul id="temp"></ul>
-  <form class="row" data-list="temp"><input class="grow" name="host" placeholder="host" autocapitalize="off">
-  <select name="minutes"><option value="15">15m</option><option value="60" selected>1h</option><option value="480">8h</option></select><button>Add</button></form></section>
-<section><h2>Denied</h2><ul id="deny"></ul>
-  <form class="row" data-list="deny"><input class="grow" name="host" placeholder="host" autocapitalize="off"><button class="bad">Add</button></form></section>
-<section><h2>MCP servers</h2><ul id="mcp"></ul></section>
-<section><h2>Folders</h2><ul id="mounts"></ul>
-  <form class="row" id="addmount"><input class="grow" name="host_path" placeholder="/home/dean/notes" autocapitalize="off">
-  <select name="mode"><option>ro</option><option>rw</option></select><button>Add</button></form></section>
-<section><h2>Log</h2><div id="log"></div></section>
-<div id="err"></div>
-<script src="/app.js"></script>
+<header class="top">
+  <div class="brand">
+    <svg viewBox="0 0 32 32" width="26" height="26" aria-hidden="true"><path d="M16 2 4 7v8c0 7.5 5 12.8 12 15 7-2.200 12-7.500 12-15V7z" fill="currentColor" opacity=".16"/><path d="M16 2 4 7v8c0 7.500 5 12.800 12 15 7-2.200 12-7.500 12-15V7z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="m11 16 3.500 3.500L21.500 12" fill="none" stroke="currentColor" stroke-width="2.200" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <span>IronHarness</span>
+  </div>
+  <div class="chips" id="chips"></div>
+  <div class="spacer"></div>
+  <label class="switch" title="Cut or restore all network access for the agent">
+    <input type="checkbox" id="net-switch"><span class="track"></span><span class="switch-label" id="net-label">Network</span>
+  </label>
+  <button class="btn danger-outline" id="panic" title="Network off, every share off, agent stopped">Panic stop</button>
+</header>
+
+<div id="banner" class="banner" hidden></div>
+
+<main>
+  <section id="attention" class="attention" aria-live="polite"></section>
+
+  <nav class="tabs" role="tablist">
+    <button role="tab" data-tab="files" class="active">Files <span class="count" id="c-files"></span></button>
+    <button role="tab" data-tab="network">Network <span class="count" id="c-network"></span></button>
+    <button role="tab" data-tab="tools">Tools</button>
+    <button role="tab" data-tab="model">Model</button>
+    <button role="tab" data-tab="voice">Voice</button>
+    <button role="tab" data-tab="activity">Activity</button>
+  </nav>
+
+  <!-- FILES -->
+  <section class="panel" id="tab-files">
+    <div class="drop" id="drop">
+      <div class="drop-title">Give the agent a file or folder</div>
+      <div class="drop-sub">Drag it here, paste its path, or choose it. In Finder, select it and press <kbd>⌥</kbd><kbd>⌘</kbd><kbd>C</kbd> to copy the path.</div>
+      <form class="row" id="share-form" autocomplete="off">
+        <input id="share-path" type="text" placeholder="/Users/you/Documents/report.pdf   or   ~/projects/notes" spellcheck="false">
+        <button type="button" class="btn" id="pick-file">Choose file…</button>
+        <button type="button" class="btn" id="pick-dir">Choose folder…</button>
+      </form>
+      <div class="row opts">
+        <div class="seg" id="share-mode" role="group" aria-label="Access">
+          <button type="button" data-v="ro" class="on">Read-only</button><button type="button" data-v="rw">Read &amp; write</button>
+        </div>
+        <label class="inline">for
+          <select id="share-for"><option value="">until I remove it</option><option value="60">1 hour</option><option value="480">8 hours</option><option value="1440">24 hours</option></select>
+        </label>
+        <button class="btn primary" id="share-go" type="submit" form="share-form">Share</button>
+      </div>
+      <div class="hint" id="share-msg"></div>
+    </div>
+
+    <div id="grants"></div>
+
+    <p class="note">
+      The agent works on <b>copies</b>. Read-only shares are refreshed from your files and anything the agent changes there is thrown away.
+      Read &amp; write shares sync both ways, and every file the agent overwrites is backed up first, deleted files go to a trash folder.
+      Turning a share off removes the copy immediately. You can also just tell the agent about a file: it will ask, and the request shows up above.
+    </p>
+  </section>
+
+  <!-- NETWORK -->
+  <section class="panel" id="tab-network" hidden>
+    <div class="card">
+      <h3>Who the agent can talk to</h3>
+      <p class="muted">Anything not listed is held for your approval. Paste &amp; file-drop sites are blocked outright.</p>
+      <form class="row" id="allow-form" autocomplete="off">
+        <input id="allow-host" type="text" placeholder="github.com   or   *.npmjs.org" spellcheck="false">
+        <button class="btn primary" type="submit">Allow</button>
+      </form>
+      <div id="allow-list" class="tags"></div>
+    </div>
+
+    <div class="card">
+      <h3>Data going out</h3>
+      <p class="muted">Web pages are tiny to ask for and big to leak. IronHarness counts what the agent <em>sends</em> to each host and cuts the connection when it passes the limit, so a quiet upload of your code can't go unnoticed.</p>
+      <div class="row">
+        <label class="inline">Limit per host
+          <input id="upload-kb" type="number" min="0" step="64" style="width:6.5em"> KB per 10 min</label>
+        <button class="btn" id="upload-save">Save</button>
+        <span class="muted small">0 = no limit</span>
+      </div>
+      <div id="uploads"></div>
+    </div>
+
+    <details class="card" id="deny-card">
+      <summary><h3 style="display:inline">Blocked</h3> <span class="count" id="c-deny"></span></summary>
+      <form class="row" id="deny-form" autocomplete="off" style="margin-top:.6rem">
+        <input id="deny-host" type="text" placeholder="host to block" spellcheck="false">
+        <button class="btn" type="submit">Block</button>
+      </form>
+      <div id="deny-list" class="tags"></div>
+    </details>
+  </section>
+
+  <!-- TOOLS -->
+  <section class="panel" id="tab-tools" hidden>
+    <div class="card">
+      <h3>Built in</h3>
+      <div class="tool-row"><div><b>request_access</b><div class="muted small">The agent asks you for a file or folder. Always available; nothing happens until you approve.</div></div><span class="pill ok">on</span></div>
+    </div>
+    <div id="servers"></div>
+    <details class="card">
+      <summary><h3 style="display:inline">Add a tool server (MCP)</h3></summary>
+      <p class="muted">Runs on this Mac, outside the box. It starts switched off and so does every tool it offers.</p>
+      <form id="mcp-form" class="stack" autocomplete="off">
+        <div class="row"><input id="mcp-name" placeholder="name (e.g. notes)" style="max-width:12rem" spellcheck="false"><input id="mcp-cmd" placeholder="command, e.g. npx -y @modelcontextprotocol/server-filesystem ~/Documents" spellcheck="false"></div>
+        <div class="row"><button class="btn primary" type="submit">Add</button><span class="hint" id="mcp-msg"></span></div>
+      </form>
+    </details>
+  </section>
+
+  <!-- MODEL -->
+  <section class="panel" id="tab-model" hidden>
+    <div class="card">
+      <h3>Model</h3>
+      <p class="muted">Requests to the model go through IronHarness. Your API key stays on this Mac and is added on the way out; the agent never sees it, and can't pick a different model.</p>
+      <form class="stack" id="model-form" autocomplete="off">
+        <div class="row">
+          <label class="inline">Provider <select id="m-provider"></select></label>
+          <label class="inline">Model <input id="m-id" type="text" spellcheck="false" style="width:18rem"></label>
+        </div>
+        <div class="row" id="m-base-row" hidden><label class="inline" style="flex:1">Base URL <input id="m-base" type="text" spellcheck="false" placeholder="http://127.0.0.1:11434/v1" style="flex:1"></label></div>
+        <div class="row"><button class="btn primary" type="submit">Use this model</button><span class="hint" id="m-msg"></span></div>
+      </form>
+      <hr>
+      <form class="stack" id="key-form" autocomplete="off">
+        <div class="row"><label class="inline" style="flex:1">API key <input id="m-key" type="password" placeholder="paste to save, stored in the macOS Keychain" style="flex:1" autocomplete="new-password"></label>
+          <button class="btn" type="submit">Save key</button><button class="btn" type="button" id="m-clear">Remove</button></div>
+        <div class="muted small" id="m-keystate"></div>
+      </form>
+    </div>
+  </section>
+
+  <!-- VOICE -->
+  <section class="panel" id="tab-voice" hidden>
+    <div class="card">
+      <h3>Voice input for the agent</h3>
+      <p class="muted">Inside pi, press <kbd id="v-keyname">ctrl+n</kbd> to start dictating and press it again to stop. The words land in pi's prompt for you to check and send. The microphone and transcription stay on this Mac (or the provider you pick); the agent only ever receives the text you send it. Changes apply to the next <code>ironharness run</code>.</p>
+      <div class="row"><label class="inline"><input type="checkbox" id="v-enabled"> Allow pi to use my microphone</label><span class="hint" id="v-state"></span></div>
+      <p class="muted small">While on, pressing the key in pi starts recording (macOS shows its orange mic dot). Recordings stop by themselves after 3 minutes, and every one is listed under Activity.</p>
+    </div>
+    <div class="card">
+      <h3>Transcription</h3>
+      <form class="stack" id="voice-form" autocomplete="off">
+        <div class="row">
+          <label class="inline">Provider <select id="v-provider"></select></label>
+          <label class="inline" id="v-model-row">Model <input id="v-model" type="text" spellcheck="false" style="width:16rem"></label>
+          <label class="inline">Language <input id="v-lang" type="text" spellcheck="false" placeholder="auto" style="width:5rem"></label>
+          <label class="inline">Key <input id="v-key" type="text" spellcheck="false" style="width:7rem"></label>
+        </div>
+        <div class="row" id="v-base-row" hidden><label class="inline" style="flex:1">Base URL <input id="v-base" type="text" spellcheck="false" placeholder="http://127.0.0.1:8080/v1" style="flex:1"></label></div>
+        <div class="row" id="v-cmd-row" hidden><label class="inline" style="flex:1">Command <input id="v-cmd" type="text" spellcheck="false" placeholder="whisper-cli -m ~/models/ggml-base.en.bin -nt -f {wav}" style="flex:1"></label></div>
+        <div class="row"><button class="btn" type="submit">Save</button><span class="hint" id="v-msg"></span></div>
+        <div class="muted small" id="v-keystate"></div>
+      </form>
+    </div>
+  </section>
+
+  <!-- ACTIVITY -->
+  <section class="panel" id="tab-activity" hidden>
+    <div class="row filters" id="filters">
+      <button class="chip on" data-f="all">All</button><button class="chip" data-f="files">Files</button><button class="chip" data-f="net">Network</button><button class="chip" data-f="mcp">Tools</button><button class="chip" data-f="alert">Alerts</button><button class="chip" data-f="model">Model</button>
+    </div>
+    <div id="log" class="log"></div>
+  </section>
+</main>
+
+<div id="toasts" class="toasts" aria-live="polite"></div>
+<script src="/app.js" type="module"></script>
 </body>
 </html>
