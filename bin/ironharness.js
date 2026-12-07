@@ -31,7 +31,7 @@ Saved for every agent (running ones pick changes up):
   ih build           rebuild the sandbox image (--pull for fresh packages)
   ih voice-setup     download the local speech model for dictation
 
-Inside:  ctrl+n dictate · /sandbox this agent's network and sharing · /add-dir <path> [rw]`;
+Inside:  hold space to dictate · /sandbox this agent's network and sharing · /add-dir <path> [rw]`;
 
 const die = msg => { console.error(`ih: ${msg}`); process.exit(1); };
 const MODEL_URL = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/';
@@ -167,7 +167,7 @@ const commands = {
     const { createVoice } = await import('../src/voice.js');
     const policy = createPolicy(paths);
     const why = createVoice({ config: () => policy.get().voice, modelsDir: paths.models }).problem();
-    row(!why, `dictation (${policy.get().voice.key})`, why);
+    row(!why, 'dictation (hold space)', why);
     process.exitCode = bad ? 1 : 0;
   },
   async 'voice-setup'() {

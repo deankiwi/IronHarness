@@ -15,7 +15,7 @@ export const DEFAULTS = {
              upload_kb: 512, upload_window_min: 10, upload_overrides: {} },
   // Folders and files you chose to "always allow", per project: { "<project dir>": [{ path, mode }] }
   shares: {},
-  voice: { key: 'ctrl+n', model: 'ggml-small.en.bin', language: null, command: null },
+  voice: { model: 'ggml-small.en.bin', language: null, command: null },
   limits: { memory: '4g', cpus: 4, pids: 512 },
 };
 

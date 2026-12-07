@@ -8,7 +8,7 @@ import path from 'node:path';
 const DEFAULT_MODEL = 'ggml-small.en.bin';
 const RATE = 16000;
 const MAX_SECONDS = 180;       // a forgotten recording stops itself
-const PARTIAL_SECONDS = 25;    // live text only re-transcribes the tail
+const CHUNK_SECONDS = 20;      // live text settles a stretch once it grows past this
 
 export function wavFromPcm(pcm, rate = RATE) {
   const h = Buffer.alloc(44);
@@ -57,13 +57,26 @@ export function createVoice({ config, modelsDir, ffmpeg = process.env.IRONHARNES
 
   const pcm = r => Buffer.concat(r.chunks);
 
+  /** Where to cut a long stretch: the quietest moment in its last few seconds, so words stay whole. */
+  function pause(audio) {
+    const step = RATE / 5 * 2, end = CHUNK_SECONDS * RATE * 2;
+    let best = end, quietest = Infinity;
+    for (let at = end - 5 * RATE * 2; at < end; at += step) {
+      let loud = 0;
+      for (let i = at; i < at + step; i += 2) loud += Math.abs(audio.readInt16LE(i));
+      if (loud < quietest) { quietest = loud; best = at + step / 2; }
+    }
+    return best;
+  }
+
   async function start({ onMax } = {}) {
     const why = problem();
     if (why) throw new Error(why);
     if (rec) throw new Error('already recording');
     const proc = spawn(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-f', 'avfoundation', '-i', ':default', '-ac', '1', '-ar', String(RATE), '-f', 's16le', '-'], { stdio: ['pipe', 'pipe', 'pipe'] });
-    const me = rec = { proc, chunks: [], err: '', exited: false };
+    const me = rec = { proc, chunks: [], err: '', exited: false, settled: [], done: 0 };
     proc.stdin.on('error', () => {});
+    const heard = new Promise(res => proc.stdout.once('data', res));
     proc.stdout.on('data', c => me.chunks.push(c));
     proc.stderr.on('data', c => { me.err += c; });
     me.exit = new Promise(res => {
@@ -71,9 +84,9 @@ export function createVoice({ config, modelsDir, ffmpeg = process.env.IRONHARNES
       proc.on('exit', () => { me.exited = true; res(); });
     });
     me.timer = setTimeout(() => { if (rec === me) onMax?.(); }, MAX_SECONDS * 1000);
-    // Give ffmpeg a moment to fail loudly (no microphone permission, no device).
-    await Promise.race([me.exit, new Promise(r => setTimeout(r, 400))]);
-    if (me.exited) {
+    // Ready as soon as sound arrives; otherwise give ffmpeg a moment to fail loudly (no permission, no device).
+    await Promise.race([me.exit, heard, new Promise(r => setTimeout(r, 1000))]);
+    if (me.exited && rec === me) {
       clearTimeout(me.timer); rec = null;
       throw new Error(me.err.trim().split('\n').pop() || 'could not open the microphone (allow it for your terminal in System Settings → Privacy)');
     }
@@ -81,10 +94,17 @@ export function createVoice({ config, modelsDir, ffmpeg = process.env.IRONHARNES
 
   /** Text for what has been said so far. */
   async function partial() {
-    if (!rec) return '';
-    const all = pcm(rec);
-    if (all.length < RATE) return '';
-    return transcribe(wavFromPcm(all.subarray(Math.max(0, all.length - PARTIAL_SECONDS * RATE * 2))));
+    const me = rec;
+    if (!me) return '';
+    let audio = pcm(me).subarray(me.done);
+    while (rec === me && audio.length > CHUNK_SECONDS * RATE * 2) {
+      const cut = pause(audio);
+      me.settled.push(await transcribe(wavFromPcm(audio.subarray(0, cut))));
+      me.done += cut;
+      audio = audio.subarray(cut);
+    }
+    const tail = audio.length < RATE ? '' : await transcribe(wavFromPcm(audio));
+    return [...me.settled, tail].filter(Boolean).join(' ');
   }
 
   async function finish() {

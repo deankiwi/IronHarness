@@ -9,6 +9,7 @@ import { createPolicy, DEFAULT_DENY } from './policy.js';
 import { create as createProxy, NET_MODES, MAC_MODES } from './proxy.js';
 import { createSandbox } from './sandbox.js';
 import { createVoice } from './voice.js';
+import { createDictation } from './dictation.js';
 import { checkShare, realPath, within } from './paths.js';
 import { unsafeProjectFiles } from './guard.js';
 
@@ -338,46 +339,36 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
 
   // ---------- voice ----------
 
-  let dictation = null; // { timer, busy, live }
+  let dictation = null;
 
-  const showVoice = (ctx, text) => ctx.ui.setWidget('ih-voice', text ? [text] : undefined);
-
-  async function startDictation(ctx) {
-    const d = dictation = { busy: true, live: '', since: Date.now() };
-    showVoice(ctx, 'starting microphone…');
-    try { await voice.start({ onMax: () => stopDictation(ctx) }); }
-    catch (e) { dictation = null; showVoice(ctx); return ctx.ui.notify(`Voice: ${e.message}`, 'error'); }
-    d.busy = false;
-    const draw = () => {
-      const s = Math.floor((Date.now() - d.since) / 1000);
-      showVoice(ctx, `● ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}  ${d.live ? '…' + d.live.slice(-90) : 'listening'}   (${policy.get().voice.key} to finish, esc to discard)`);
-    };
-    draw();
-    let transcribing = false;
-    d.timer = setInterval(async () => {
-      draw();
-      if (transcribing) return;
-      transcribing = true;
-      try { const t = await voice.partial(); if (dictation === d && t) d.live = t; } catch {} finally { transcribing = false; }
-    }, 1000);
+  // pi's own editor, with hold-space-to-talk in front of it. Only keys meant for the prompt arrive
+  // here, so a space pressed in a question or a menu never starts the microphone.
+  function promptEditor(ctx, ...args) {
+    class Prompt extends piSdk.CustomEditor {
+      wantsKeyRelease = true;
+      handleInput(data) {
+        if (data.includes('\x1b[200~')) return super.handleInput(data); // pasted text is never a key held down
+        this.talk.input(data);
+      }
+    }
+    const editor = new Prompt(...args, { embedWorkingStatus: true });
+    const redraw = () => args[0].requestRender();
+    const type = data => { piSdk.CustomEditor.prototype.handleInput.call(editor, data); redraw(); };
+    dictation?.cancel();
+    dictation = editor.talk = createDictation({
+      voice, keys: tui,
+      editor: {
+        type,
+        insert: text => { editor.insertTextAtCursor(text); redraw(); },
+        undo: () => { editor.undo(); redraw(); },
+        getText: () => editor.getText(),
+        textBeforeCursor: () => { const { line, col } = editor.getCursor(); return editor.getLines()[line].slice(0, col); },
+      },
+      status: text => ctx.ui.setWidget('ih-voice', text ? [text] : undefined),
+      notify: (text, level) => ctx.ui.notify(text, level),
+    });
+    return editor;
   }
-
-  async function stopDictation(ctx, discard = false) {
-    const d = dictation;
-    if (!d || d.busy) return;
-    d.busy = true;
-    clearInterval(d.timer);
-    try {
-      if (discard) return void voice.cancel();
-      showVoice(ctx, 'transcribing…');
-      const text = await voice.stop();
-      if (text) ctx.ui.pasteToEditor(text + ' ');
-      else ctx.ui.notify('Voice: heard nothing', 'warning');
-    } catch (e) { ctx.ui.notify(`Voice: ${e.message}`, 'error'); }
-    finally { dictation = null; showVoice(ctx); }
-  }
-
-  const toggleDictation = ctx => dictation ? stopDictation(ctx) : startDictation(ctx);
 
   // ---------- wiring ----------
 
@@ -428,16 +419,15 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       start().then(offerRepo).catch(e => ui?.ui.notify(`Sandbox failed to start: ${e.message}`, 'error'));
       footer();
       if (!ui) return;
+      ui.ui.setEditorComponent((...args) => promptEditor(ctx, ...args));
       ui.ui.onTerminalInput(data => {
         if (tui.isKeyRelease(data)) return;
         if (Date.now() - askedAt < SETTLE_MS && tui.matchesKey(data, 'enter')) return { consume: true };
-        if (tui.matchesKey(data, policy.get().voice.key)) { toggleDictation(ctx); return { consume: true }; }
-        if (dictation && tui.matchesKey(data, 'escape')) { stopDictation(ctx, true); return { consume: true }; }
       });
     });
 
     pi.on('session_shutdown', async event => {
-      if (dictation) await stopDictation(ui, true);
+      dictation?.cancel();
       ui = null;
       if (event.reason !== 'quit') return;
       await ready?.catch(() => {}); // don't tear down half-started containers
@@ -455,6 +445,5 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       },
     });
     pi.registerCommand('add-dir', { description: 'Give the sandbox another file or folder: /add-dir <path> [rw]', handler: async (args, ctx) => shareCommand(args, ctx) });
-    pi.registerCommand('voice', { description: 'Start or stop dictation', handler: async (_args, ctx) => toggleDictation(ctx) });
   };
 }

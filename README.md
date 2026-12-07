@@ -34,7 +34,8 @@ In the session:
 - `/sandbox`: menu for this agent's network and shared folders.
 - `/add-dir <path> [rw]`: share something before it asks.
 - `!command` runs in the sandbox too.
-- **ctrl+n** dictates: words appear as you speak, ctrl+n again puts the text in your prompt, esc discards. Local
+- **Hold space** to dictate: words appear in your prompt as you speak, let go to finish, then edit or send. Esc
+  discards. A tapped space types as usual. Needs keyboard auto-repeat to be on and not set very slow. Local
   whisper.cpp, nothing leaves the Mac. Needs `brew install ffmpeg whisper-cpp` and `ih voice-setup`.
 
 `ih doctor` checks the setup.
@@ -91,7 +92,7 @@ Docker:    sandbox ── internal network ── gate
   commits and branches work but `git remote add` and `git push -u` don't (do those yourself).
 - Tools it installs (`npm -g`, `pip --user`, `uv tool`, `go`/`cargo install`) persist in `~/.ironharness/tools`.
 - Only `read`, `write`, `edit`, `bash` and `request_access` exist. Other pi extensions, MCP, skills and project `.pi` config are off.
-- Settings: `~/.ironharness/policy.json` (allowed and blocked sites, shares, upload limit, voice key, limits). Log: `~/.ironharness/log.jsonl`.
+- Settings: `~/.ironharness/policy.json` (allowed and blocked sites, shares, upload limit, voice model, limits). Log: `~/.ironharness/log.jsonl`.
 
 ## Limits (honest)
 
