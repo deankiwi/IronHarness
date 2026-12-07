@@ -149,8 +149,8 @@ whatever `--net` says. `ih` says where it goes when it starts. `"conversation": 
 
 Your words appear at once, exactly as without correction. The correction replaces them a moment later only if you
 haven't typed, moved the cursor or sent in the meantime, and one undo (ctrl+-) gives back what was heard. If you
-speak again first, both are checked together. An answer is thrown away if it is slow, adds or drops words, changes
-a number or a "not", or sounds unlike what was heard. Those checks are rough: they can refuse a good fix, and a
+speak again first, both are checked together. An answer is thrown away if it is slow, adds words, drops any beyond
+fillers and what you took back, changes a number or a "not", or sounds unlike what was heard. Those checks are rough: they can refuse a good fix, and a
 wrong word that sounds like the right one gets through, so read before you send.
 
 ## Network
