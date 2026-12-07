@@ -40,7 +40,7 @@ const TURNS = new Set(['no', 'not', 'never', 'none', 'nothing', 'nor', 'neither'
   'cannot', 'shouldnt', 'mustnt', 'enable', 'disable', 'allow', 'block', 'deny', 'add', 'remove', 'delete', 'keep', 'true', 'false', 'on', 'off', 'start', 'stop',
   'include', 'exclude', 'increase', 'decrease', 'before', 'after', 'all', 'only', 'install', 'uninstall', 'public', 'private']);
 // How people take something back. A bare "no" counts only when it was set off by punctuation.
-const MARKER_WORDS = new Set(['no', 'wait', 'sorry', 'i', 'mean', 'meant', 'actually', 'scratch', 'that', 'or', 'rather', 'make', 'correction']);
+const NOT_TAKEN_BACK = new Set(['no', 'wait', 'sorry', 'i', 'mean', 'meant', 'actually']); // never what was being retracted
 const TAKE_BACK = /\b(no wait|no sorry|sorry|i mean|i meant|actually|scratch that|or rather|rather|make that|wait|correction)\b/;
 const SPOKEN_NO = /[,.;:!?—-]\s*no\b\s*[,.;:—-]|[,.;—-]\s*no\s+(make|use|call)\b/i;
 
@@ -97,17 +97,21 @@ export function objection(heard, fixed, vocabulary = []) {
   if (!b.length) return 'empty';
   const known = new Set(vocabulary.map(v => words(v).join('')));
   const spokenNo = SPOKEN_NO.test(heard);
-  const takesBack = list => TAKE_BACK.test(list.join(' ')) || (spokenNo && list.includes('no'));
+  // A take-back is "what you said, then 'sorry' or the like". Without something before it, as in
+  // "I actually don't want that", it is just a word, and removing what follows would be rewriting.
+  const takesBack = list => {
+    const part = list.join(' ');
+    const marker = TAKE_BACK.exec(part) || (spokenNo && /\bno\b/.exec(part));
+    return !!marker && part.slice(0, marker.index).split(' ').some(w => w && !NOT_TAKEN_BACK.has(w) && !FILLERS.has(w));
+  };
   let changed = 0;
   for (const d of differences(a, b)) {
     const from = d.a.join(''), to = d.b.join('');
     if (from === to) continue; // only the spacing or punctuation differs
-    // "bar, actually baz" -> "baz": what stays must be words from that same stretch, and what was taken
-    // back must go with the "I mean". Removing only that would turn "delete, I mean archive" into both.
-    if (takesBack(d.a) && d.a.length <= 14 && d.b.every(w => d.a.includes(w) || SMALL.has(w))) {
-      if (!d.b.length && d.a.every(w => MARKER_WORDS.has(w) || FILLERS.has(w))) return `keeps what was taken back, dropping only "${d.a.join(' ')}"`;
-      continue;
-    }
+    // "bar, actually baz" -> "baz": what was taken back goes, together with the "actually", and anything
+    // that stays is from that same stretch. (Removing only "I mean" from "delete, I mean archive" is refused
+    // below: it would ask for both.)
+    if (takesBack(d.a) && d.a.length <= 14 && d.b.every(w => d.a.includes(w) || SMALL.has(w))) continue;
     if (!d.b.length) {
       const repeats = d.a.join(' ') === a.slice(d.at - d.a.length, d.at).join(' ') || d.a.join(' ') === a.slice(d.at + d.a.length, d.at + 2 * d.a.length).join(' ');
       if (repeats || d.a.every(w => FILLERS.has(w))) continue;
