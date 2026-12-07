@@ -1,17 +1,13 @@
-// Host-side egress proxy: CONNECT + absolute-URI HTTP, host-side DNS, policy decisions,
-// pending approvals, internal routing. Listens on TCP (the agent's gate relays to it) and
-// requires Proxy-Authorization so nothing else on this machine can use it.
+// The sandbox's only way out: CONNECT + absolute-URI HTTP, host-side DNS, policy decisions and
+// pending approvals. Runs inside your pi process; the sandbox's gate relays to it. It requires
+// Proxy-Authorization so nothing else on this machine can use it.
 import { EventEmitter } from 'node:events';
 import http from 'node:http';
 import net from 'node:net';
-import fs from 'node:fs';
-import path from 'node:path';
 import dns from 'node:dns/promises';
 import crypto from 'node:crypto';
 
-export const INTERNAL_SUFFIX = '.ih.internal';
-const INTERNAL = { 'mcp.ih.internal': 'mcpSock', 'model.ih.internal': 'modelSock', 'voice.ih.internal': 'voiceSock' };
-const PENDING_MS = 60_000;
+const PENDING_MS = 120_000;
 
 // What the agent is told when it is refused. The point is to make it stop and ask rather than
 // improvise: a block is a deliberate boundary, and working around one is the real risk.
@@ -19,7 +15,7 @@ const REASONS = {
   'deny-list': 'the user has blocked this host', 'network-off': 'the user has turned the network off',
   'port': 'only web ports are allowed', 'dns-fail': 'the name does not resolve', 'rebind': 'it resolves to a private address',
   'user-deny': 'the user said no', 'pending-timeout': 'the user has not approved it yet', 'upload-budget': 'it has received more data than the upload limit allows',
-  'proxy-auth': 'bad proxy credentials', 'unknown-internal': 'unknown internal service',
+  'proxy-auth': 'bad proxy credentials',
 };
 const BLOCK_WINDOW_MS = 5 * 60_000, ESCALATE_AT = 3, ALERT_AT = 5;
 
@@ -63,8 +59,7 @@ function splitHostPort(s, defPort) {
   return { host: normHost(m[1]), port };
 }
 
-export function create({ store, paths, pendingTimeoutMs = PENDING_MS, lookup, listen = { host: '127.0.0.1', port: 0 }, auth = null } = {}) {
-  paths = paths || store.paths;
+export function create({ store, pendingTimeoutMs = PENDING_MS, lookup, listen = { host: '127.0.0.1', port: 0 }, auth = null } = {}) {
   const ev = new EventEmitter();
   const resolve = lookup || (async host => (await dns.lookup(host, { all: true })).map(a => a.address));
   const pending = new Map();      // id -> { id, host, port, ts, waiters: Set, timer }
@@ -73,14 +68,13 @@ export function create({ store, paths, pendingTimeoutMs = PENDING_MS, lookup, li
   const usage = new Map();        // host -> [{ ts, bytes }] bytes sent *to* the host
   const overBudget = new Map();   // host -> { host, sent, limit, ts, until }
   const tunnels = new Set();      // { host, port, via, client, upstream }
+  const session = new Map();      // host -> 'allow' | 'deny', answers that last until pi exits
   let server = null;
 
   const log = (e) => { try { store.log({ kind: 'net', ...e }); } catch {} };
 
-  // Returns { action: 'allow'|'deny'|'pending', reason, internal?, addr? }
+  // Returns { action: 'allow'|'deny'|'pending', reason, addr? }
   async function evaluate(host, port) {
-    if (INTERNAL[host]) return { action: 'allow', reason: 'internal', internal: paths[INTERNAL[host]] };
-    if (host.endsWith(INTERNAL_SUFFIX)) return { action: 'deny', reason: 'unknown-internal' };
     const p = store.get().network;
     if (!p.enabled) return { action: 'deny', reason: 'network-off' };
     if (!(p.ports || []).includes(port)) return { action: 'deny', reason: 'port' };
@@ -95,6 +89,8 @@ export function create({ store, paths, pendingTimeoutMs = PENDING_MS, lookup, li
     // DNS rebinding guard: a public-looking name pointing at the LAN.
     if (!p.lan_default && anyPrivate && !isLocalName(host)) return { action: 'deny', reason: 'rebind' };
     const addr = addrs[0];
+    if (session.get(host) === 'deny') return { action: 'deny', reason: 'user-deny' };
+    if (session.get(host) === 'allow') return { action: 'allow', reason: 'session', via: 'session', addr };
     if (anyMatch(p.allow, host)) return { action: 'allow', reason: 'allow-list', via: 'allow', addr };
     if (tempMatch(p.temp, host)) return { action: 'allow', reason: 'temp', via: 'temp', addr };
     if (p.lan_default && allPrivate) return { action: 'allow', reason: 'lan', via: 'lan', addr };
@@ -126,7 +122,7 @@ export function create({ store, paths, pendingTimeoutMs = PENDING_MS, lookup, li
     clearTimeout(entry.timer);
     ev.emit('resolved', { id: entry.id, host: entry.host, port: entry.port, decision });
     for (const w of entry.waiters) {
-      if (decision === 'allow' || decision === 'allow-temp') {
+      if (decision === 'allow' || decision === 'allow-temp' || decision === 'session') {
         // Re-evaluate (store now updated) so ports/rebind checks still apply.
         evaluate(entry.host, w.port).then(d => w.res(d.action === 'pending' ? { action: 'deny', reason: 'pending' } : d),
           () => w.res({ action: 'deny', reason: 'error' }));
@@ -134,7 +130,7 @@ export function create({ store, paths, pendingTimeoutMs = PENDING_MS, lookup, li
     }
   }
 
-  function decide(id, action, { minutes = 60, remember = false } = {}) {
+  function decide(id, action, { minutes = 60, remember = false, once = false } = {}) {
     const entry = pending.get(id);
     if (!entry) return false;
     const host = entry.host;
@@ -146,7 +142,10 @@ export function create({ store, paths, pendingTimeoutMs = PENDING_MS, lookup, li
     } else if (action === 'allow-temp') {
       const expires = Date.now() + Math.max(1, Number(minutes) || 60) * 60_000;
       store.update(p => { p.network.temp = p.network.temp.filter(t => normHost(t.host) !== host); p.network.temp.push({ host, expires }); });
+    } else if (action === 'session') {
+      session.set(host, 'allow');
     } else if (action === 'deny') {
+      if (!once) session.set(host, 'deny'); // don't ask again for the same host this session
       if (remember) store.update(p => { if (!p.network.deny.includes(host)) p.network.deny.push(host); });
     } else throw new Error('bad action: ' + action);
     log({ host, port: entry.port, decision: 'user-' + action, id, ...(action === 'allow-temp' ? { minutes } : {}), ...(remember ? { remember } : {}) });
@@ -157,9 +156,7 @@ export function create({ store, paths, pendingTimeoutMs = PENDING_MS, lookup, li
   const listPending = () => [...pending.values()].map(({ id, host, port, ts }) => ({ id, host, port, ts }));
 
   // ---- connections ----
-  function connectUpstream(d, host, port) {
-    return d.internal ? net.connect(d.internal) : net.connect({ host: d.addr, port });
-  }
+  const connectUpstream = (d, port) => net.connect({ host: d.addr, port });
 
   // Upload accounting. TLS hides *what* is sent but not how much, and an agent that is quietly
   // pushing a codebase somewhere sends far more than one that is fetching a web page.
@@ -179,7 +176,7 @@ export function create({ store, paths, pendingTimeoutMs = PENDING_MS, lookup, li
     if (sent > limit && !overBudget.has(host)) {
       const hit = { host, sent, limit, ts: now, until: now + windowMs };
       overBudget.set(host, hit);
-      for (const t of [...tunnels]) if (!t.internal && t.host === host) { tunnels.delete(t); t.client.destroy(); t.upstream.destroy(); }
+      for (const t of [...tunnels]) if (t.host === host) { tunnels.delete(t); t.client.destroy(); t.upstream.destroy(); }
       const a = { kind: 'upload-budget', host, sent, limit, message: `The agent tried to send ${(sent / 1024).toFixed(0)} KB to ${host} (limit ${(limit / 1024).toFixed(0)} KB per ${windowMs / 60000} min). Connection cut.` };
       store.log({ type: 'alert', ...a });
       ev.emit('alert', a);
@@ -205,7 +202,7 @@ export function create({ store, paths, pendingTimeoutMs = PENDING_MS, lookup, li
 
   function track(t) {
     tunnels.add(t);
-    if (!t.internal) t.client.on('data', c => addUpload(t.host, c.length));
+    t.client.on('data', c => addUpload(t.host, c.length));
     const done = () => { tunnels.delete(t); t.client.destroy(); t.upstream.destroy(); };
     t.client.on('close', done); t.upstream.on('close', done);
     t.client.on('error', done); t.upstream.on('error', done);
@@ -262,14 +259,14 @@ export function create({ store, paths, pendingTimeoutMs = PENDING_MS, lookup, li
     log({ host, port, method: 'CONNECT', decision: d.action, reason: d.reason });
     if (d.action !== 'allow') return deny(client, d.reason === 'dns-fail' ? 502 : 403, d.reason, d.pendingId ? `X-IH-Pending: ${d.pendingId}\r\n` : '', note(host, port, d.reason));
     if (client.destroyed) return;
-    const upstream = connectUpstream(d, host, port);
+    const upstream = connectUpstream(d, port);
     upstream.once('connect', () => {
       client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
       if (head?.length) upstream.write(head);
       upstream.pipe(client); client.pipe(upstream);
     });
     upstream.once('error', () => { if (!client.destroyed && !client.bytesWritten) deny(client, 502, 'upstream'); else client.destroy(); });
-    track({ host, port, via: d.via || 'internal', internal: !!d.internal, client, upstream });
+    track({ host, port, via: d.via, client, upstream });
   }
 
   async function onRequest(req, res) {
@@ -289,14 +286,13 @@ export function create({ store, paths, pendingTimeoutMs = PENDING_MS, lookup, li
     }
     const headers = { ...req.headers };
     for (const h of ['proxy-connection', 'proxy-authorization', 'connection', 'keep-alive']) delete headers[h];
-    const opts = { method: req.method, path: u.pathname + u.search, headers, agent: false };
-    if (d.internal) opts.socketPath = d.internal; else Object.assign(opts, { host: d.addr, port });
+    const opts = { method: req.method, path: u.pathname + u.search, headers, agent: false, host: d.addr, port };
     const up = http.request(opts, r => { res.writeHead(r.statusCode, r.headers); r.pipe(res); });
     up.on('error', () => { if (!res.headersSent) { res.writeHead(502, { 'x-ih-reason': 'upstream' }); res.end(); } else res.destroy(); });
-    if (!d.internal) req.on('data', c => addUpload(host, c.length));
+    req.on('data', c => addUpload(host, c.length));
     up.on('socket', s => {
       // Track so network-off / allow removal can cut long-lived requests too.
-      const t = { host, port, via: d.via || 'internal', internal: !!d.internal, client: req.socket, upstream: s };
+      const t = { host, port, via: d.via, client: req.socket, upstream: s };
       tunnels.add(t); s.once('close', () => tunnels.delete(t));
     });
     req.pipe(up);
@@ -306,7 +302,6 @@ export function create({ store, paths, pendingTimeoutMs = PENDING_MS, lookup, li
   function onChange(policy) {
     const n = policy.network;
     for (const t of [...tunnels]) {
-      if (t.internal) continue;
       let ok = n.enabled && !anyMatch(n.deny, t.host);
       if (ok && t.via === 'allow') ok = anyMatch(n.allow, t.host) || tempMatch(n.temp, t.host);
       if (ok && t.via === 'temp') ok = tempMatch(n.temp, t.host) || anyMatch(n.allow, t.host);
@@ -320,8 +315,12 @@ export function create({ store, paths, pendingTimeoutMs = PENDING_MS, lookup, li
   }
 
   Object.defineProperty(ev, 'port', { get: () => server?.address()?.port });
+  /** Forget a session answer (used when you change your mind with /net allow|block). */
+  const forget = host => session.delete(normHost(host));
+  const sessionHosts = () => [...session].filter(([, v]) => v === 'allow').map(([h]) => h);
+
   return Object.assign(ev, {
-    decide, listPending, uploadStats, raiseBudget, listBudgetHits,
+    decide, listPending, uploadStats, raiseBudget, listBudgetHits, forget, sessionHosts,
     tunnelCount: () => tunnels.size,
     async start() {
       server = http.createServer(onRequest);

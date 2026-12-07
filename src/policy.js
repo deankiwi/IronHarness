@@ -1,0 +1,53 @@
+// What you have decided: ~/.ironharness/policy.json. Several sessions can run at once, so every
+// read goes back to the file and every update is a read-modify-write.
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+
+// Paste sites, anonymous file drops and request catchers: places data goes to disappear.
+export const DEFAULT_DENY = ['pastebin.com', '*.pastebin.com', 'paste.ee', 'hastebin.com', 'dpaste.org', 'ix.io', 'termbin.com', '0x0.st',
+  'transfer.sh', 'file.io', 'anonfiles.com', '*.anonfiles.com', 'gofile.io', 'catbox.moe', 'webhook.site', '*.pipedream.net', '*.requestcatcher.com',
+  'requestbin.com', '*.ngrok.io', '*.ngrok-free.app', '*.trycloudflare.com', '*.loca.lt', 'hooks.slack.com'];
+
+export const DEFAULTS = {
+  network: { enabled: true, lan_default: false, allow: [], deny: DEFAULT_DENY, temp: [], ports: [80, 443],
+             upload_kb: 512, upload_window_min: 10, upload_overrides: {} },
+  // Folders and files you chose to "always allow", per project: { "<project dir>": [{ path, mode }] }
+  shares: {},
+  voice: { key: 'ctrl+n', model: 'ggml-small.en.bin', language: null, command: null },
+  limits: { memory: '4g', cpus: 4, pids: 512 },
+};
+
+function merge(base, over) {
+  for (const [k, v] of Object.entries(over || {}))
+    base[k] = v && typeof v === 'object' && !Array.isArray(v) && base[k] && typeof base[k] === 'object' ? merge(base[k], v) : v;
+  return base;
+}
+
+export function createPolicy(paths) {
+  const ev = new EventEmitter();
+  let last = structuredClone(DEFAULTS);
+  function load() {
+    try { last = merge(structuredClone(DEFAULTS), JSON.parse(fs.readFileSync(paths.policy, 'utf8'))); }
+    catch (e) { if (e.code === 'ENOENT') last = structuredClone(DEFAULTS); /* half-edited file: keep the last good one */ }
+    return structuredClone(last);
+  }
+  return Object.assign(ev, {
+    paths,
+    get: load,
+    update(fn) {
+      const draft = load();
+      fn(draft);
+      const now = Date.now();
+      draft.network.temp = draft.network.temp.filter(t => t.expires > now);
+      const tmp = `${paths.policy}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(draft, null, 2) + '\n', { mode: 0o600 });
+      fs.renameSync(tmp, paths.policy);
+      last = draft;
+      ev.emit('change', structuredClone(draft));
+      return structuredClone(draft);
+    },
+    log(event) {
+      try { fs.appendFileSync(paths.log, JSON.stringify({ ts: Date.now(), ...event }) + '\n', { mode: 0o600 }); } catch {}
+    },
+  });
+}

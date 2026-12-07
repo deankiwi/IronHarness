@@ -1,0 +1,395 @@
+// IronHarness as a pi extension. pi runs on your Mac as usual (your login, model, sessions, keys);
+// everything the model does with its tools happens in a Docker sandbox, and whenever it wants more
+// than the project folder you get asked, right there in the terminal.
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createPolicy } from './policy.js';
+import { create as createProxy, normHost } from './proxy.js';
+import { createSandbox } from './sandbox.js';
+import { createVoice } from './voice.js';
+import { checkShare, within } from './paths.js';
+import { unsafeProjectFiles } from './guard.js';
+
+export const TOOLS = ['read', 'write', 'edit', 'bash', 'request_access'];
+
+// Paths that mean the sandbox's own filesystem, never a request for something on your Mac.
+const SANDBOX_OWN = /^\/(tmp|ih|home\/node|usr|bin|sbin|lib\w*|etc|opt|proc|sys|dev|var|run)(\/|$)/;
+
+const REFUSED = what => `${what} This is a deliberate boundary the user set, not a fault to fix. Do not work around it; ` +
+  `tell the user what you needed and why, then carry on with what you can.`;
+
+export const SANDBOX_NOTES = `
+## Sandbox
+
+Your tools (bash, read, write, edit) run inside a Linux container on the user's Mac, not on the Mac itself.
+
+- The project folder is mounted at its real path, so paths the user pastes work as-is.
+- Sharing something new restarts the container: background processes stop and /tmp is emptied.
+- Nothing else on the Mac is visible. To see another file or folder, call read on it (the user is asked)
+  or request_access before using it from bash.
+- Network access goes through a proxy; the user is asked about each new site. A command that reaches a new
+  site pauses until they answer.
+- git hooks and .git/config are read-only. There is no apt or sudo; install tools with npm install -g,
+  pip install --user, uv tool install, go install or cargo install (they persist between sessions).
+- If something is refused, do not look for another route. Say what you needed and why, and let the user decide.
+- Do not send the user's files or code anywhere unless they asked for exactly that.
+`;
+
+const tilde = p => { const h = os.homedir(); return within(p, h) ? '~' + p.slice(h.length) : p; };
+
+export function createExtension({ piSdk, tui, paths, project, repo = null, env = {} }) {
+  const policy = createPolicy(paths);
+  const token = crypto.randomBytes(24).toString('hex');
+  const proxy = createProxy({ store: policy, auth: token });
+  const sandbox = createSandbox({ toolsDir: paths.tools, limits: policy.get().limits, env });
+  const voice = createVoice({ config: () => policy.get().voice, modelsDir: paths.models });
+
+  // Survives /new, /resume and /reload: one sandbox for as long as pi is open.
+  let ui = null;           // the current session's ctx, when there is a terminal to ask in
+  let ready = null;
+  let queue = Promise.resolve();
+  const refused = new Set(); // paths you said no to, so you aren't asked again and again
+
+  sandbox.share(project, 'rw');
+  for (const s of policy.get().shares[project] || []) {
+    try { sandbox.share(checkShare(s.path, { ironHome: paths.home }).path, s.mode); } catch { /* gone or moved */ }
+  }
+
+  function start() {
+    if (!ready) {
+      ready = (async () => {
+        await proxy.start();
+        await sandbox.start({ port: proxy.port, token });
+      })();
+      ready.catch(() => { ready = null; });
+    }
+    return ready;
+  }
+
+  // pi can only show one dialog at a time.
+  const inTurn = fn => { const r = queue.then(fn, fn); queue = r.catch(() => {}); return r; };
+
+  function footer() {
+    if (!ui) return;
+    const extra = sandbox.mounts.size - 1;
+    const parts = ['⬢ sandboxed'];
+    if (!policy.get().network.enabled) parts.push('network off');
+    if (extra > 0) parts.push(`+${extra} shared`);
+    ui.ui.setStatus('ironharness', ui.ui.theme.fg('dim', parts.join(' · ')));
+  }
+
+  // ---------- files ----------
+
+  // In a subfolder or a linked worktree, git's own folder is outside what was shared.
+  let offered = false;
+  async function offerRepo() {
+    if (offered || !ui || !repo) return;
+    offered = true;
+    let target;
+    try { target = checkShare(repo, { ironHome: paths.home }).path; } catch { return; }
+    if (!sandbox.modeOf(target)) await askShare(target, 'rw', 'This folder is part of that git repository; git needs it to work.');
+  }
+
+  function addShare(target, mode, { always = false } = {}) {
+    sandbox.share(target, mode);
+    if (always) policy.update(p => {
+      const list = (p.shares[project] ||= []).filter(s => s.path !== target);
+      p.shares[project] = [...list, { path: target, mode }];
+    });
+    policy.log({ type: 'share', path: target, mode, always });
+    footer();
+  }
+
+  function removeShare(target) {
+    if (target === project || !sandbox.unshare(target)) return false;
+    policy.update(p => { p.shares[project] = (p.shares[project] || []).filter(s => s.path !== target); });
+    policy.log({ type: 'share', path: target, mode: 'off' });
+    footer();
+    return true;
+  }
+
+  /** Ask to mount `target` (an existing, vetted host path). Returns true once it is available. */
+  function askShare(target, want, why) {
+    return inTurn(async () => {
+      const have = sandbox.modeOf(target);
+      if (have === 'rw' || (have && want === 'ro')) return true;
+      if (!ui || refused.has(`${want}:${target}`)) return false;
+      const verb = want === 'rw' ? 'read and change' : 'read';
+      const YES = 'Yes, for this session';
+      const ALWAYS = 'Yes, always for this project';
+      const RW = 'Yes, and let it make changes';
+      const NO = 'No';
+      const answer = await ui.ui.select(`Let the agent ${verb} ${tilde(target)}?${why ? `\n${why}` : ''}`,
+        want === 'rw' ? [YES, ALWAYS, NO] : [YES, ALWAYS, RW, NO]);
+      if (!answer || answer === NO) {
+        if (answer === NO) refused.add(`${want}:${target}`);
+        policy.log({ type: 'share', path: target, refused: true });
+        return false;
+      }
+      addShare(target, answer === RW ? 'rw' : want, { always: answer === ALWAYS });
+      return true;
+    });
+  }
+
+  /**
+   * Called before a file tool touches `p`. Returns the path to use inside the sandbox, asking you
+   * first if it is somewhere on your Mac that isn't shared yet.
+   */
+  async function access(p, want) {
+    await start();
+    // Resolve symlinks as far as the path exists, so the question names what would really be opened.
+    let head = p, tail = '';
+    while (head !== path.dirname(head) && !fs.existsSync(head)) { tail = path.join(path.basename(head), tail); head = path.dirname(head); }
+    const real = fs.realpathSync(head);
+    const full = tail ? path.join(real, tail) : real;
+    const have = sandbox.modeOf(full);
+    if (have === 'rw' || (have && want === 'ro')) return full;
+    if (!have && SANDBOX_OWN.test(p)) return p;
+    // A file that doesn't exist yet needs its folder; nothing on the Mac there means the sandbox's own.
+    if (head === '/' || (tail && want === 'ro')) return full;
+    let target;
+    try { target = checkShare(real, { ironHome: paths.home }).path; }
+    catch (e) { throw new Error(REFUSED(`${e.message}.`)); }
+    if (!await askShare(target, want)) throw new Error(REFUSED(`The user has not given ${want === 'rw' ? 'write' : 'read'} access to ${target}.`));
+    return full;
+  }
+
+  // ---------- tool backends ----------
+
+  const sh = (script, ...args) => sandbox.run(['sh', '-c', script, 'sh', ...args]);
+
+  // pi saves long command output to a file on the Mac and tells the model to read it from there.
+  const spills = new RegExp(`^${os.tmpdir().replace(/\/+$/, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/pi-bash-[0-9a-f]+\\.log$`);
+  const isSpill = p => { try { return spills.test(p) && fs.lstatSync(p).isFile(); } catch { return false; } };
+
+  const readOps = {
+    access: async p => { if (!isSpill(p)) await sh('test -r "$1" || { echo "ENOENT: no such file or not readable: $1" >&2; exit 1; }', await access(p, 'ro')); },
+    readFile: async p => isSpill(p) ? fs.readFileSync(p) : sandbox.run(['cat', '--', await access(p, 'ro')]),
+    detectImageMimeType: async p => {
+      if (isSpill(p)) return null;
+      const t = (await sandbox.run(['file', '--mime-type', '-b', '--', await access(p, 'ro')])).toString().trim();
+      return ['image/jpeg', 'image/png', 'image/gif', 'image/webp'].includes(t) ? t : null;
+    },
+  };
+  const writeOps = {
+    mkdir: async d => { await sandbox.run(['mkdir', '-p', '--', await access(d, 'rw')]); },
+    writeFile: async (p, content) => { await sandbox.run(['sh', '-c', 'cat > "$1"', 'sh', await access(p, 'rw')], { input: content }); },
+  };
+  const editOps = {
+    access: async p => { await sh('test -r "$1" && test -w "$1" || { echo "ENOENT: no such file or not writable: $1" >&2; exit 1; }', await access(p, 'rw')); },
+    readFile: async p => sandbox.run(['cat', '--', await access(p, 'rw')]),
+    writeFile: writeOps.writeFile,
+  };
+  const bashOps = {
+    // `env` from pi is deliberately ignored: it is your Mac's environment, keys and all.
+    exec: async (command, cwd, { onData, signal, timeout }) => {
+      await start();
+      if (!sandbox.modeOf(cwd) && !await askShare(cwd, 'rw')) throw new Error(REFUSED(`The user has not shared ${cwd}.`));
+      return sandbox.shell(command, cwd, { onData, signal, timeout });
+    },
+  };
+
+  // ---------- network ----------
+
+  proxy.on('pending', ({ id, host, port }) => {
+    inTurn(async () => {
+      if (!proxy.listPending().some(p => p.id === id)) return;
+      if (!ui) return proxy.decide(id, 'deny', { once: true });
+      const gone = new AbortController();
+      const onResolved = r => { if (r.id === id) gone.abort(); };
+      proxy.on('resolved', onResolved);
+      const YES = 'Yes, for this session';
+      const ALWAYS = "Yes, and don't ask again";
+      const NO = 'No';
+      try {
+        const answer = await ui.ui.select(`Let the agent connect to ${host}${port === 443 || port === 80 ? '' : ':' + port}?`, [YES, ALWAYS, NO], { signal: gone.signal });
+        if (gone.signal.aborted) return;
+        if (answer === YES) proxy.decide(id, 'session');
+        else if (answer === ALWAYS) proxy.decide(id, 'allow');
+        else proxy.decide(id, 'deny', { once: answer !== NO });
+      } finally { proxy.off('resolved', onResolved); }
+    });
+  });
+
+  proxy.on('alert', a => {
+    if (!ui) return;
+    if (a.kind !== 'upload-budget') return ui.ui.notify(a.message, 'warning');
+    inTurn(async () => {
+      const MORE = 'Let it send up to 20 MB';
+      const answer = await ui.ui.select(a.message, ['Keep it blocked', MORE]);
+      if (answer === MORE) proxy.raiseBudget(a.host, 20 * 1024);
+    });
+  });
+
+  // ---------- /sandbox ----------
+
+  function setNetwork(on) {
+    policy.update(p => { p.network.enabled = on; });
+    footer();
+    ui?.ui.notify(`Network ${on ? 'on' : 'off'} for the sandbox`, 'info');
+  }
+
+  function setHost(host, list) {
+    host = normHost(host.replace(/^[a-z]+:\/\//i, '').split('/')[0]);
+    policy.update(p => {
+      p.network.allow = p.network.allow.filter(h => h !== host);
+      p.network.deny = p.network.deny.filter(h => h !== host);
+      if (list) p.network[list].push(host);
+    });
+    proxy.forget(host);
+    ui?.ui.notify(`${host}: ${list === 'allow' ? 'always allowed' : list === 'deny' ? 'blocked' : 'will ask again'}`, 'info');
+  }
+
+  function shareCommand(raw, ctx) {
+    const m = /^(.*?)(?:\s+(rw|--rw))?$/.exec(raw.trim());
+    if (!m[1]) return ctx.ui.notify('Usage: /add-dir <file or folder> [rw]', 'warning');
+    try {
+      const { path: target } = checkShare(m[1], { cwd: ctx.cwd, ironHome: paths.home });
+      const mode = m[2] ? 'rw' : 'ro';
+      addShare(target, mode);
+      refused.clear();
+      ctx.ui.notify(`Shared ${tilde(target)} (${mode === 'rw' ? 'read and write' : 'read only'}) until you quit`, 'info');
+    } catch (e) { ctx.ui.notify(e.message, 'error'); }
+  }
+
+  async function menu(ctx) {
+    for (;;) {
+      const n = policy.get().network;
+      const items = [[`Network is ${n.enabled ? 'on — turn it off' : 'OFF — turn it on'}`, () => setNetwork(!n.enabled)]];
+      for (const [p, mode] of sandbox.mounts) {
+        if (p !== project) items.push([`Shared: ${tilde(p)} (${mode === 'rw' ? 'read/write' : 'read'}) — stop sharing`, () => { removeShare(p); }]);
+      }
+      items.push(['Share a file or folder…', async () => {
+        const raw = await ctx.ui.input('Path to share (add " rw" to allow changes)', '~/Documents/notes');
+        if (raw) shareCommand(raw, ctx);
+      }]);
+      for (const h of n.allow) items.push([`Site allowed: ${h} — remove`, () => setHost(h, null)]);
+      for (const h of proxy.sessionHosts()) items.push([`Site allowed this session: ${h} — remove`, () => setHost(h, null)]);
+      items.push(['Done', null]);
+      const picked = await ctx.ui.select(`Sandbox: ${tilde(project)} is read/write`, items.map(i => i[0]));
+      const action = items.find(i => i[0] === picked)?.[1];
+      if (!action) return;
+      await action();
+    }
+  }
+
+  // ---------- voice ----------
+
+  let dictation = null; // { timer, busy, live }
+
+  const showVoice = (ctx, text) => ctx.ui.setWidget('ih-voice', text ? [text] : undefined);
+
+  async function startDictation(ctx) {
+    const d = dictation = { busy: true, live: '', since: Date.now() };
+    showVoice(ctx, 'starting microphone…');
+    try { await voice.start({ onMax: () => stopDictation(ctx) }); }
+    catch (e) { dictation = null; showVoice(ctx); return ctx.ui.notify(`Voice: ${e.message}`, 'error'); }
+    d.busy = false;
+    const draw = () => {
+      const s = Math.floor((Date.now() - d.since) / 1000);
+      showVoice(ctx, `● ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}  ${d.live ? '…' + d.live.slice(-90) : 'listening'}   (${policy.get().voice.key} to finish, esc to discard)`);
+    };
+    draw();
+    let transcribing = false;
+    d.timer = setInterval(async () => {
+      draw();
+      if (transcribing) return;
+      transcribing = true;
+      try { const t = await voice.partial(); if (dictation === d && t) d.live = t; } catch {} finally { transcribing = false; }
+    }, 1000);
+  }
+
+  async function stopDictation(ctx, discard = false) {
+    const d = dictation;
+    if (!d || d.busy) return;
+    d.busy = true;
+    clearInterval(d.timer);
+    try {
+      if (discard) return void voice.cancel();
+      showVoice(ctx, 'transcribing…');
+      const text = await voice.stop();
+      if (text) ctx.ui.pasteToEditor(text + ' ');
+      else ctx.ui.notify('Voice: heard nothing', 'warning');
+    } catch (e) { ctx.ui.notify(`Voice: ${e.message}`, 'error'); }
+    finally { dictation = null; showVoice(ctx); }
+  }
+
+  const toggleDictation = ctx => dictation ? stopDictation(ctx) : startDictation(ctx);
+
+  // ---------- wiring ----------
+
+  return function ironharness(pi) {
+    const wrap = (create, operations, extra = {}) => {
+      const base = create(project, { operations, ...extra });
+      pi.registerTool({ ...base, execute: (id, params, signal, onUpdate, ctx) =>
+        create(ctx?.cwd || project, { operations, ...extra }).execute(id, params, signal, onUpdate, ctx) });
+    };
+    wrap(piSdk.createReadToolDefinition, readOps);
+    wrap(piSdk.createWriteToolDefinition, writeOps);
+    wrap(piSdk.createEditToolDefinition, editOps);
+    wrap(piSdk.createBashToolDefinition, bashOps, { exposeSessionEnvironment: false });
+
+    pi.registerTool({
+      name: 'request_access',
+      label: 'Request access',
+      description: 'Ask the user to make a file or folder on their Mac (outside the project) available in the sandbox, at the same path. Use before running bash commands on it.',
+      parameters: { type: 'object', required: ['path'], properties: {
+        path: { type: 'string', description: 'Absolute path, or ~/...' },
+        write: { type: 'boolean', description: 'true only if you need to change it' },
+        reason: { type: 'string', description: 'One short sentence shown to the user' },
+      } },
+      async execute(_id, params, _signal, _onUpdate, ctx) {
+        await start();
+        const { path: target } = checkShare(params.path, { cwd: ctx.cwd, ironHome: paths.home });
+        const want = params.write ? 'rw' : 'ro';
+        const ok = await askShare(target, want, params.reason ? String(params.reason).slice(0, 200) : '');
+        if (!ok) throw new Error(REFUSED(`The user has not given access to ${target}.`));
+        return { content: [{ type: 'text', text: `${target} is now available (${sandbox.modeOf(target) === 'rw' ? 'read and write' : 'read only'}) at that same path.` }], details: {} };
+      },
+    });
+
+    // `!command` typed by you runs in the sandbox too, so what you see matches what the agent sees.
+    pi.on('user_bash', () => ({ operations: bashOps }));
+
+    pi.on('before_agent_start', async event => ({ systemPrompt: event.systemPrompt + '\n' + SANDBOX_NOTES }));
+
+    pi.on('session_start', async (_event, ctx) => {
+      ui = ctx.hasUI ? ctx : null;
+      const unsafe = unsafeProjectFiles(project);
+      if (unsafe) { ctx.ui.notify(unsafe, 'error'); console.error(`ironharness: ${unsafe}`); process.exit(1); }
+      start().then(offerRepo).catch(e => ctx.ui.notify(`Sandbox failed to start: ${e.message}`, 'error'));
+      footer();
+      if (!ui) return;
+      ui.ui.onTerminalInput(data => {
+        if (tui.isKeyRelease(data)) return;
+        if (tui.matchesKey(data, policy.get().voice.key)) { toggleDictation(ctx); return { consume: true }; }
+        if (dictation && tui.matchesKey(data, 'escape')) { stopDictation(ctx, true); return { consume: true }; }
+      });
+    });
+
+    pi.on('session_shutdown', async event => {
+      if (dictation) await stopDictation(ui, true);
+      ui = null;
+      if (event.reason !== 'quit') return;
+      await sandbox.stop();
+      await proxy.stop();
+      ready = null;
+    });
+
+    pi.registerCommand('sandbox', {
+      description: 'What the agent can reach: network, sites, shared folders (also: /sandbox net off, /sandbox allow|block <site>)',
+      handler: async (args, ctx) => {
+        const [verb, arg] = args.trim().split(/\s+/);
+        if (!verb) return menu(ctx);
+        if (verb === 'net' && (arg === 'on' || arg === 'off')) return setNetwork(arg === 'on');
+        if (verb === 'allow' && arg) return setHost(arg, 'allow');
+        if (verb === 'block' && arg) return setHost(arg, 'deny');
+        ctx.ui.notify('Usage: /sandbox [net on|off | allow <site> | block <site>]', 'warning');
+      },
+    });
+    pi.registerCommand('add-dir', { description: 'Give the sandbox another file or folder: /add-dir <path> [rw]', handler: async (args, ctx) => shareCommand(args, ctx) });
+    pi.registerCommand('voice', { description: 'Start or stop dictation', handler: async (_args, ctx) => toggleDictation(ctx) });
+  };
+}

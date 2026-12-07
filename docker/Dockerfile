@@ -1,4 +1,5 @@
-# The agent's container image. Built once with network access; at run time the container has none.
+# The sandbox the agent's commands run in. Built once with network access; at run time it has none
+# except through your approvals. pi itself runs on your Mac, not in here.
 FROM node:24-bookworm-slim
 
 # Everyday tools, so the agent rarely needs to install anything. Anything else it installs itself
@@ -13,19 +14,11 @@ RUN apt-get update \
 
 RUN pip install --no-cache-dir --break-system-packages uv
 
-# Common JS tooling, installed globally in the image.
 RUN npm install -g --ignore-scripts --no-audit --no-fund pnpm typescript tsx \
  && npm cache clean --force
 
-# pi, the coding agent. No install scripts run.
-ARG PI_VERSION=latest
-RUN npm install -g --ignore-scripts --no-audit --no-fund @earendil-works/pi-coding-agent@${PI_VERSION} \
- && npm cache clean --force
-
 COPY gate.js /opt/ih/gate.js
-COPY ih-voice.ts /opt/ih/extensions/ih-voice.ts
 
 USER node
 ENV HOME=/home/node
-WORKDIR /workspace
-CMD ["pi"]
+WORKDIR /tmp

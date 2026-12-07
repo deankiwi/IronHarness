@@ -1,6 +1,6 @@
 {
   "name": "ironharness",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "bin": {
     "ironharness": "bin/ironharness.js",
@@ -12,5 +12,5 @@
   "engines": {
     "node": ">=22.19"
   },
-  "description": "Run an AI coding agent in a Docker box you control: files, network, tools and data leaving."
+  "description": "pi, with its tools in a Docker sandbox you control: files, network and data leaving."
 }
