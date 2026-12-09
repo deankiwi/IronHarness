@@ -12,6 +12,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { within } from './paths.js';
 import { createWatch } from './protect.js';
+import { PIPE } from './serve.js';
 
 const DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../docker');
 const DOCKER = process.env.IRONHARNESS_DOCKER || 'docker';
@@ -342,6 +343,12 @@ export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag(
       proxyUrl = `http://ih:${token}@${gateName}:3128`;
       target = to;
       await ensure();
+    },
+
+    /** A process whose stdin/stdout is a connection to localhost:<port> inside, or null if the sandbox isn't running. */
+    pipe(port) {
+      if (!alive(box)) return null;
+      return spawn(DOCKER, ['exec', '-i', `${name}-${generation}`, 'node', '-e', PIPE, String(port)], { stdio: ['pipe', 'pipe', 'ignore'] });
     },
 
     /** Run a program in the sandbox and collect its output (used for file reads and writes). */

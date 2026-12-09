@@ -29,6 +29,7 @@ const REASONS = {
   'port': 'only web ports are allowed', 'dns-fail': 'the name does not resolve', 'rebind': 'it resolves to a private address',
   'user-deny': 'the user said no', 'pending-timeout': 'the user has not approved it yet', 'upload-budget': 'it has received more data than the upload limit allows',
   'proxy-auth': 'bad proxy credentials',
+  'served': "that port on the user's computer shows this sandbox's own localhost (the user is viewing it there); use localhost:<port> directly",
 };
 const BLOCK_WINDOW_MS = 5 * 60_000, ESCALATE_AT = 3, ALERT_AT = 5;
 
@@ -110,6 +111,7 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
     block: new Set(),
     ports: new Set((settings.ports || []).map(Number)),
     blockedPorts: new Set(),
+    served: new Set(),     // ports on this computer that lead back into the sandbox (/sandbox serve)
   };
   const pending = new Map();      // id -> { id, host, port, mac, key, ts, waiters, timer }
   const blocks = [];              // timestamps of recent refusals, for escalation + alerts
@@ -127,6 +129,8 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
 
   function macRule(port) {
     const yes = { action: 'allow', reason: 'mac', addr: 'localhost', mac: true };
+    // Going out to it would only come back in, round and round.
+    if (me.served.has(port)) return { action: 'deny', reason: 'served' };
     if (me.mac === 'off') return { action: 'deny', reason: 'mac-off' };
     if (me.mac === 'all') return yes;
     if (me.blockedPorts.has(port)) return { action: 'deny', reason: 'user-deny' };
@@ -237,6 +241,8 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
 
   function setMode(next) { me.mode = next; log({ mode: next }); recheck(); }
   function setMac(next) { me.mac = next; log({ mac: next }); recheck(); }
+  /** Ports on this computer that lead into the sandbox: the agent can't reach those as services. */
+  function setServed(ports) { me.served = new Set(ports.map(Number)); recheck(); }
 
   // Cut connections the rules no longer permit, and release questions that are now moot.
   function recheck() {
@@ -260,7 +266,7 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
   function openPorts() {
     if (me.mac === 'off') return [];
     const all = [...me.ports, ...(me.mode === 'locked' ? [] : saved().mac_ports)];
-    return [...new Set(all)].filter(p => !me.blockedPorts.has(p)).sort((a, b) => a - b);
+    return [...new Set(all)].filter(p => !me.blockedPorts.has(p) && !me.served.has(p)).sort((a, b) => a - b);
   }
 
   // ---- upload limit ----
@@ -398,7 +404,7 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
 
   Object.defineProperty(ev, 'port', { get: () => server?.address()?.port });
   return Object.assign(ev, {
-    decide, set, setMode, setMac, state, openPorts, raiseBudget,
+    decide, set, setMode, setMac, setServed, state, openPorts, raiseBudget,
     listPending: () => [...pending.values()].map(({ id, host, port, mac, ts }) => ({ id, host, port, mac, ts })),
     async start() {
       server = http.createServer(onRequest);

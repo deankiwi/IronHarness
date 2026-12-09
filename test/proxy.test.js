@@ -157,3 +157,14 @@ test('your own network address counts as your computer however it is written', (
   const hex = own.split('.').map(n => Number(n).toString(16).padStart(2, '0')).join('').replace(/^(.{4})/, '$1:');
   for (const spelling of [own, `::ffff:${own}`, `::ffff:${hex}`, `0:0:0:0:0:ffff:${hex}`]) assert.ok(isMacName(spelling), spelling);
 });
+
+test('a Mac port that leads back into the sandbox is never reachable from it', async t => {
+  const { agent, mac, port } = await setup(t);
+  const open = await agent({ mode: 'open', mac: 'all', ports: [port] });
+  assert.deepEqual(open.openPorts(), [port]);
+  open.setServed([port]);
+  assert.equal(await open.try(mac), 'served');
+  assert.deepEqual(open.openPorts(), []);
+  open.setServed([]);
+  assert.match(await open.try(mac), /^hello localhost:/);
+});

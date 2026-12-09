@@ -10,6 +10,7 @@ import { toolsFor } from './home.js';
 import { SANDBOXED_TOOLS, piDir, switchedOff, modelSwapped } from './pi.js';
 import { create as createProxy, NET_MODES, MAC_MODES } from './proxy.js';
 import { createSandbox, imageCreated } from './sandbox.js';
+import { serve } from './serve.js';
 import { conversations, lookUp } from './history.js';
 import { createLatest, findUpdates, summary } from './updates.js';
 import { createVoice } from './voice.js';
@@ -44,6 +45,9 @@ Your tools (bash, read, write, edit) run inside a Linux container on the user's 
   localhost:<port> as normal. To reach any other service there (database, dev server…), run
   "ih-forward <port>" once: it asks the user if needed, then localhost:<port> is that service. Give that
   command no short timeout, because it waits for their answer.
+- The user's browser can't reach this container by itself. To let them see a server you run here (a web
+  app on port 3000, say), tell them to type "/sandbox serve 3000"; then localhost:3000 on their computer
+  shows it. Run long-lived servers in the background (e.g. with nohup … &) so your command returns.
 - git hooks (also a core.hooksPath folder such as .husky) and .git/config are read-only (so e.g. "git remote add" and "git push -u" fail). Your commits already carry the user's git
   name and email; don't set an identity. There is no apt or sudo; install tools with npm install -g,
   pip install --user, uv tool install, go install or cargo install (they persist between sessions).
@@ -97,6 +101,7 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
   let ready = null;
   let queue = Promise.resolve();
   const refused = new Set(); // paths you said no to, so you aren't asked again and again
+  const served = new Map();  // port on your Mac -> what /sandbox serve opened there
   let askedAt = 0;
 
   const ask = (title, options, opts) => { askedAt = Date.now(); return ui.ui.select(title, options, opts); };
@@ -133,6 +138,7 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
     const parts = ['⬢ sandboxed', `net ${mode}`, `mac ${mac}`];
     const ports = proxy.openPorts();
     if (ports.length) parts.push(`localhost ${ports.map(p => ':' + p).join(' ')} → Mac`);
+    if (served.size) parts.push(`serving ${[...served.values()].map(s => s.macPort === s.port ? ':' + s.port : `:${s.macPort}←:${s.port}`).join(' ')}`);
     if (extra > 0) parts.push(`+${extra} shared`);
     const wideOpen = mode === 'open' || mac === 'all';
     ui.ui.setStatus('ironharness', ui.ui.theme.fg(wideOpen ? 'warning' : 'dim', parts.join(' · ')));
@@ -309,7 +315,39 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
     ask: 'saved sites pass, anything new asks', open: 'any website',
   };
   const MAC_HELP = { off: 'nothing on your Mac', listed: 'only chosen ports', ask: 'asks for each port', all: 'every port on your Mac' };
-  const USAGE = 'Usage: /sandbox [net off|locked|ask|open] [mac off|ask|all|<port>] [allow|block <site> [always]] [remove <site|port>]';
+  const USAGE = 'Usage: /sandbox [net off|locked|ask|open] [mac off|ask|all|<port>] [allow|block <site> [always]] [remove <site|port>] [serve <port> [mac-port]] [unserve <port>]';
+
+  // ---------- /sandbox serve: the sandbox's localhost:<port> on your Mac ----------
+
+  const validPort = n => /^\d+$/.test(n || '') && +n > 0 && +n < 65536;
+  const syncServed = () => { proxy.setServed([...served.keys()]); footer(); };
+
+  async function startServing(port, macPort = port) {
+    if (served.get(macPort)?.port === port) return ui?.ui.notify(`Already serving: http://localhost:${macPort}`, 'info');
+    stopServing(macPort, { quiet: true });
+    if (proxy.openPorts().includes(macPort)) {
+      return ui?.ui.notify(`Port ${macPort} on your Mac is open to the agent (as its localhost:${macPort}), so it can't also lead back in. First: /sandbox remove ${macPort}, or use another Mac port: /sandbox serve ${port} <mac-port>`, 'warning');
+    }
+    try {
+      served.set(macPort, await serve({ port, macPort, open: () => sandbox.pipe(port) }));
+    } catch (e) {
+      const why = e.code === 'EADDRINUSE' ? `something on your Mac already uses port ${macPort}. Pick another: /sandbox serve ${port} <mac-port>` : e.message;
+      return ui?.ui.notify(`Could not serve port ${port}: ${why}`, 'error');
+    }
+    policy.log({ type: 'serve', port, macPort });
+    syncServed();
+    ui?.ui.notify(`http://localhost:${macPort} on your Mac now shows localhost:${port} in the sandbox, until you quit or /sandbox unserve ${macPort}. ` +
+      'Pages you open there run in your browser, outside the sandbox.', 'info');
+  }
+  function stopServing(macPort, { quiet = false } = {}) {
+    const s = served.get(macPort);
+    if (!s) return quiet || ui?.ui.notify(`Nothing is served on port ${macPort}.`, 'warning');
+    s.close();
+    served.delete(macPort);
+    policy.log({ type: 'unserve', port: s.port, macPort });
+    syncServed();
+    if (!quiet) ui?.ui.notify(`Stopped serving http://localhost:${macPort}`, 'info');
+  }
 
   function setMode(mode) {
     proxy.setMode(mode);
@@ -339,6 +377,8 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
     else if (verb === 'mac' && /^\d+$/.test(arg || '')) setRule(arg, 'allow', always);
     else if ((verb === 'allow' || verb === 'block') && arg) setRule(arg, verb, always);
     else if (verb === 'remove' && arg) setRule(arg, null);
+    else if (verb === 'serve' && validPort(arg) && (!extra || validPort(extra))) startServing(+arg, +(extra || arg));
+    else if (verb === 'unserve' && validPort(arg)) stopServing(+arg);
     else return false;
     return true;
   }
@@ -375,6 +415,12 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       for (const h of saved.allow) rule(`Allowed (saved): ${h}`, h);
       for (const n of saved.mac_ports) rule(`Allowed (saved): Mac port ${n}`, `mac:${n}`);
       for (const h of saved.deny.filter(h => !DEFAULT_DENY.includes(h))) rule(`Blocked (saved): ${h}`, h);
+      for (const s of served.values()) items.push([`Serving: localhost:${s.macPort} on your Mac → sandbox :${s.port} — stop`, () => stopServing(s.macPort)]);
+      items.push(['Open a sandbox port in your browser…', async () => {
+        const [port, macPort = port] = ((await ctx.ui.input('Port in the sandbox (and, if different, the port to use on your Mac)', '3000'))?.trim() || '').split(/\s+/);
+        if (validPort(port) && validPort(macPort)) await startServing(+port, +macPort);
+        else if (port) ctx.ui.notify('That is not a port number.', 'warning');
+      }]);
       for (const [p, mode] of sandbox.mounts) {
         if (p !== project) items.push([`Shared: ${tilde(p)} (${mode === 'rw' ? 'read/write' : 'read'}) — stop sharing`, () => { removeShare(p); }]);
       }
@@ -503,8 +549,9 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       const ports = proxy.openPorts();
       // Earlier conversations are never loaded in advance, only looked up.
       const past = policy.get().history ? '- Earlier conversations are not loaded. Only when the user refers to one, look it up with the history tool.\n' : '';
-      const opened = ports.length ? `\nOn the user's computer, reachable right now: ${ports.map(p => `localhost:${p}`).join(', ')}\n` : '';
+      let opened = ports.length ? `\nOn the user's computer, reachable right now: ${ports.map(p => `localhost:${p}`).join(', ')}\n` : '';
       const { mode, mac } = proxy.state();
+      if (served.size) opened += `\nThe user is viewing these ports of this container in their own browser: ${[...served.values()].map(s => `localhost:${s.port}` + (s.macPort === s.port ? '' : ` (as localhost:${s.macPort} on their computer)`)).join(', ')}. A server you run there on 127.0.0.1 is enough.\n`;
       return { systemPrompt: `${event.systemPrompt}\n${SANDBOX_NOTES}${past}\nRight now:\n- ${NET_NOTE[mode]}\n- ${MAC_NOTE[mac]}\n${opened}` };
     });
 
@@ -539,13 +586,15 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       ui = null;
       if (event.reason !== 'quit') return;
       await ready?.catch(() => {}); // don't tear down half-started containers
+      for (const s of served.values()) s.close();
+      served.clear();
       await sandbox.stop();
       await proxy.stop();
       ready = null;
     });
 
     pi.registerCommand('sandbox', {
-      description: 'What this agent can reach: internet, your Mac, sites, shared folders',
+      description: 'What this agent can reach: internet, your Mac, sites, shared folders; serve <port> to open the sandbox\'s localhost:<port> in your browser',
       handler: async (args, ctx) => {
         const words = args.trim().split(/\s+/).filter(Boolean);
         if (!words.length) return menu(ctx);

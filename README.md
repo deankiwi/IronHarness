@@ -202,6 +202,7 @@ A `locked` agent ignores your saved sites and ports, and its Mac access is off u
 | take it back | `/sandbox remove github.com` (also unsaves it) | `ih remove github.com` |
 | open a Mac port | `/sandbox mac 5432` | `ih allow mac:5432` |
 | change mode | `/sandbox net locked`, `/sandbox mac off` | `network.mode` / `mac` in the policy file |
+| see a sandbox port in your browser | `/sandbox serve 3000` | |
 
 Removing or blocking also cuts connections that are already open. `*.example.com` matches subdomains only.
 
@@ -212,6 +213,14 @@ documentation written for your machine just works. The agent can't also run its 
 Otherwise `localhost` is the sandbox itself. The agent runs `ih-forward <port>` to reach a service on your Mac:
 with `--mac ask` that raises the question, and afterwards `localhost:<port>` is the service. `--mac all` doesn't
 mirror every port by itself.
+
+**Seeing what the agent runs.** `/sandbox serve 3000` makes `http://localhost:3000` on your Mac show port 3000
+in the sandbox, so you can open the agent's dev server in your browser while the agent checks it with `curl`
+from inside. If 3000 is already taken on your Mac, pick another: `/sandbox serve 3000 8080`. It lasts until you
+quit or `/sandbox unserve 3000`. It listens on your Mac's loopback only and changes nothing about the
+sandbox's own network: each connection is a `docker exec` into the sandbox, so a server there listening only
+on `127.0.0.1` works too. Only you can turn it on; the agent is told to ask you. Bear in mind that a page you
+open runs in your browser, outside the sandbox, with your browser's network and cookies for `localhost`.
 
 Agents don't affect each other's rules, but saved lists (`always` / `ih allow`) are shared. Agents in the same
 folder also share its files and the tools installed for that project.
