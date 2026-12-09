@@ -13,10 +13,25 @@ On a Mac with:
 - **pi 1.x** (`npm install -g @earendil-works/pi-coding-agent`; tested with 1.8)
 
 ```sh
-git clone <this repository> ~/ironharness
+git clone https://github.com/deankiwi/IronHarness.git ~/ironharness
 cd ~/ironharness && npm link    # puts `ih` on your PATH; keep the folder, `ih` runs from it
 ih doctor                       # checks the above
 ```
+
+### Optional: dictation
+
+Only needed to dictate by holding space; everything else works without it.
+
+```sh
+brew install ffmpeg whisper-cpp   # ffmpeg records the microphone; whisper.cpp turns speech into text offline
+ih voice-setup                    # downloads the speech model (~470 MB) to ~/.ironharness/models
+```
+
+The speech model is OpenAI's [Whisper](https://github.com/openai/whisper) (MIT licence), converted for
+[whisper.cpp](https://github.com/ggml-org/whisper.cpp) and downloaded from that project's
+[Hugging Face page](https://huggingface.co/ggerganov/whisper.cpp). The download is pinned to one revision and
+checked against its SHA-256, and is refused if it doesn't match. The model is data, not a program, and runs
+entirely on your Mac.
 
 Then tell pi which model to use. If you already use pi, there is nothing to do: `ih` uses the same login, models
 and default. Otherwise either sign in (`ih auth login`, or `/login` inside), or use a local model:
@@ -113,8 +128,8 @@ In the session:
 - `!command` runs in the sandbox too.
 - **Hold space** to dictate: words appear in your prompt as you speak, let go to finish, then edit or send. Esc
   discards. A tapped space types as usual. Needs keyboard auto-repeat to be on and not set very slow. Local
-  whisper.cpp: nothing leaves the Mac unless you turn on [correction](#dictation). Needs
-  `brew install ffmpeg whisper-cpp` and `ih voice-setup`.
+  whisper.cpp: nothing leaves the Mac unless you turn on [correction](#dictation). Needs the
+  [optional dictation setup](#optional-dictation).
 
 `ih doctor` checks the setup.
 

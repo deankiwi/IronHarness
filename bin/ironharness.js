@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // `ih` is pi, sandboxed. Run it in a project folder; every pi flag works.
 import { execFileSync, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -38,7 +39,19 @@ Saved for every agent (running ones pick changes up):
 Inside:  hold space to dictate · /sandbox this agent's network and sharing · /add-dir <path> [rw]`;
 
 const die = msg => { console.error(`ih: ${msg}`); process.exit(1); };
-const MODEL_URL = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/';
+// whisper.cpp's speech models (OpenAI's Whisper, converted by the whisper.cpp project), pinned to one
+// revision and checked against the SHA-256 that Hugging Face lists for it.
+const MODEL_URL = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/';
+const MODEL_SHA256 = {
+  'ggml-tiny.en.bin': '921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f',
+  'ggml-base.en.bin': 'a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002',
+  'ggml-small.en.bin': 'c6138d6d58ecc8322097e0f987c32f1be8bb0a18532a3f88f734d1bbf9c41e5d',
+  'ggml-small.bin': '1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b',
+  'ggml-medium.en.bin': 'cc37e93478338ec7700281a7ac30a10128929eb8f427dda2e865faa8f6da4356',
+  'ggml-medium.bin': '6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208',
+  'ggml-large-v3-turbo.bin': '1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69',
+  'ggml-large-v3.bin': '64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2',
+};
 
 async function loadPi() {
   const old = nodeProblem();
@@ -229,10 +242,16 @@ const commands = {
     const model = /^ggml-[\w.-]+\.bin$/.test(set) ? set : 'ggml-small.en.bin';
     const dest = path.join(paths.models, model);
     if (!fs.existsSync(dest)) {
-      console.log(`Downloading ${model} to ${dest}…`);
-      const r = spawnSync('curl', ['-fL', '--progress-bar', '-o', `${dest}.part`, MODEL_URL + encodeURIComponent(model)], { stdio: 'inherit' });
+      const want = MODEL_SHA256[model];
+      if (!want) die(`no known checksum for ${model}; use one of ${Object.keys(MODEL_SHA256).join(', ')}, or put the file in ${paths.models} yourself`);
+      console.log(`Downloading ${model} (OpenAI's Whisper, via whisper.cpp on Hugging Face) to ${dest}…`);
+      const part = `${dest}.part`;
+      const r = spawnSync('curl', ['-fL', '--progress-bar', '-o', part, MODEL_URL + encodeURIComponent(model)], { stdio: 'inherit' });
       if (r.status !== 0) die(`download failed${r.error ? `: ${r.error.message}` : ''}`);
-      fs.renameSync(`${dest}.part`, dest);
+      const hash = crypto.createHash('sha256');
+      for await (const chunk of fs.createReadStream(part)) hash.update(chunk);
+      if (hash.digest('hex') !== want) { fs.rmSync(part, { force: true }); die(`${model} did not match its known checksum; deleted it`); }
+      fs.renameSync(part, dest);
     }
     console.log('Speech model ready. You also need: brew install ffmpeg whisper-cpp');
   },
