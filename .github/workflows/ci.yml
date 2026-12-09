@@ -14,7 +14,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm test # the end-to-end test skips itself here (no pi, no Docker)
+      - run: npm install -g @earendil-works/pi-coding-agent@1
+      - run: npm test # the end-to-end test skips itself here (no Docker)
 
   tag:
     needs: test
