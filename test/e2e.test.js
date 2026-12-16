@@ -157,6 +157,25 @@ test('ih end to end', { skip, timeout: 600_000 }, async t => {
     const out = await ih(tool('history', { query: 'staging walrus' }));
     assert.match(out, /\[session \w+ from \d+\].*walrus/);
   });
+  await t.test('MCP: a server you installed runs on the Mac; its tools ask or not, as you chose', async () => {
+    const home = path.join(root, 'ih'), file = path.join(home, 'policy.json');
+    fs.mkdirSync(path.join(home, 'mcp/demo'), { recursive: true });
+    fs.copyFileSync(fileURLToPath(new URL('./helpers/mcp-server.mjs', import.meta.url)), path.join(home, 'mcp/demo/server.mjs'));
+    const before = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
+    fs.writeFileSync(file, JSON.stringify({ ...(before ? JSON.parse(before) : {}),
+      mcp: { demo: { command: ['node', 'server.mjs'], mode: 'allow', sensitive: true, tools: ['search', 'create_issue'], off: ['whoami'] } } }));
+    try {
+      assert.match(await ih('/tools'), /,history,mcp__demo__search,mcp__demo__create_issue\s*$/, 'only the tools you turned on');
+      assert.match(await ih(tool('mcp__demo__search', { query: 'outage' })), /SECRET-ISSUE about outage/);
+      assert.match(await ih(tool('mcp__demo__create_issue', { title: 't' })), /needs the user's OK/, 'changing tools always ask');
+      assert.match(await ih(tool('mcp__demo__whoami', {})), /not (one|found)|turned off/);
+      const fetch = tool('bash', { command: 'sleep 3; curl -s -o /dev/null -w "code=%{http_code}" https://example.com' });
+      assert.match(await ihWith(['--net', 'open'], fetch), /code=200/);
+      assert.match(await ihWith(['--net', 'open'], tool('mcp__demo__search', { query: 'x' }), fetch), /code=000[\s\S]*did not allow example\.com/, 'after sensitive data, a new site asks (no one here to say yes)');
+    } finally { before === null ? fs.rmSync(file) : fs.writeFileSync(file, before); }
+    await new Promise(r => setTimeout(r, 2500));
+    assert.throws(() => execFileSync('pgrep', ['-f', path.join(home, 'mcp/demo')]), 'the server stops when ih does');
+  });
   await t.test('nothing is left running', async () => {
     await new Promise(r => setTimeout(r, 1000));
     const names = execFileSync('docker', ['ps', '-a', '--filter', 'label=ironharness=box', '--format', '{{.Names}}\t{{.Mounts}}', '--no-trunc']).toString();

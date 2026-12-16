@@ -21,6 +21,8 @@ import { holdForAnswers, refusedHint } from './hold.js';
 import { checkShare, realPath, within } from './paths.js';
 import { unsafeProjectFiles } from './guard.js';
 import { createDockerAccess, createKubeAccess, dockerFiles, kubeContexts, kubeFiles } from './cluster.js';
+import { createServers, installFlow, removeServer, secretFlow, changedSources, toContent, toolName, readOnly, showArgs, summaryOf, MODES as MCP_MODES, MODE_HELP as MCP_HELP } from './mcp.js';
+import { piCompletions, word } from './complete.js';
 
 export const TOOLS = SANDBOXED_TOOLS;
 
@@ -57,6 +59,12 @@ Your tools (bash, read, write, edit) run inside a Linux container on the user's 
   agrees, the docker and kubectl commands here work read-only for a limited time (kubectl with the user's
   context names; switch with --context or "kubectl config use-context"). To connect to a port a container
   publishes on the user's computer, run "ih-forward <port>".
+- MCP tools (named mcp__<server>__<tool>) reach the user's own services through servers that run on their
+  computer, not here. The user may be asked before each call, so call one only when the task needs it, and
+  ask for just what you need. If the user wants an MCP server you wrote installed, test it here first, then
+  tell them to type "/mcp install" in this folder. Mark tools that only read with annotations
+  { readOnlyHint: true }; every other tool always needs the user's OK per call. Never hard-code tokens: the
+  server reads them from environment variables, which the user fills in when installing it.
 - If something is refused, do not look for another route. Say what you needed and why, and let the user decide.
 - Do not send the user's files or code anywhere unless they asked for exactly that.
 - Do not open .env or other files of secrets unless the task needs it, and don't print what is in them.
@@ -112,6 +120,13 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
 
   const ask = (title, options, opts) => { askedAt = Date.now(); return ui.ui.select(title, options, opts); };
 
+  // MCP servers you installed: they run on your Mac; the agent gets their tools (see mcp.js).
+  const servers = createServers({ root: paths.mcp, config: () => policy.get().mcp, log: e => policy.log(e) });
+  const mcpTools = new Map(); // pi tool name -> { server, tool }
+  const mcpTrusted = new Set(); // "server/tool" you said not to ask about again, until you quit
+  let piApi = null;
+  let connecting = Promise.resolve();
+
   sandbox.share(project, 'rw');
   for (const s of policy.get().shares[project] || []) {
     try {
@@ -154,7 +169,11 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
     if (served.size) parts.push(`serving ${[...served.values()].map(s => s.macPort === s.port ? ':' + s.port : `:${s.macPort}←:${s.port}`).join(' ')}`);
     if (extra > 0) parts.push(`+${extra} shared`);
     for (const [kind, g] of Object.entries(grants)) parts.push(`${kind === 'docker' ? 'docker' : 'k8s'} read (${g.until ? left(g) : 'session'})`);
-    const wideOpen = mode === 'open' || mac === 'all';
+    const on = [...new Set([...mcpTools.values()].map(t => t.server))];
+    if (on.length) parts.push(`mcp ${on.join(' ')}`);
+    const { guarded } = proxy.state();
+    if (guarded) parts.push(`read ${guarded}: new sites ask`);
+    const wideOpen = mode === 'open' || mac === 'all' || !!guarded;
     ui.ui.setStatus('ironharness', ui.ui.theme.fg(wideOpen ? 'warning' : 'dim', parts.join(' · ')));
   }
 
@@ -296,8 +315,11 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       const ALWAYS = 'Yes, every agent from now on';
       const NO = 'No';
       const what = mac ? `port ${port} on your Mac` : `${clean(host)}${port === 443 || port === 80 ? '' : ':' + port}`;
+      // After sensitive data came in, a yes is only for now: a saved site would stay open to the next one too.
+      const { guarded } = proxy.state();
+      const note = guarded && !mac ? `\nThis agent has read data from ${clean(guarded)}, which you marked sensitive: anything sent there could include it.` : '';
       try {
-        const answer = await ask(`Let the agent connect to ${what}?`, [NO, YES, ALWAYS], { signal: gone.signal });
+        const answer = await ask(`Let the agent connect to ${what}?${note}`, note ? [NO, YES] : [NO, YES, ALWAYS], { signal: gone.signal });
         if (gone.signal.aborted) return;
         if (answer === YES) proxy.decide(id, 'session');
         else if (answer === ALWAYS) {
@@ -416,6 +438,235 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       ctx.ui.notify(`${LABEL[kind]}: read-only for the agent (${left(g)})${g.what ? `, contexts ${g.what.join(', ')}` : ''}. /sandbox ${kind} off to end it.`, 'info');
     } catch (e) { ctx.ui.notify(`${LABEL[kind]}: ${e.message}`, 'error'); }
   }
+
+  // ---------- MCP servers ----------
+
+  /** Start a server you installed and give the agent the tools you turned on. */
+  async function connectServer(name) {
+    const { tools } = await servers.connect(name);
+    const cfg = policy.get().mcp[name];
+    if (!cfg || !piApi) return tools;
+    const names = [];
+    for (const t of tools.filter(t => (cfg.tools || []).includes(t.name))) {
+      const id = toolName(name, t.name);
+      names.push(id);
+      if (mcpTools.get(id)?.tool === t) continue;
+      mcpTools.set(id, { server: name, tool: t });
+      piApi.registerTool({
+        name: id,
+        label: `${name}: ${t.name}`,
+        description: `${t.description || t.name}\n(MCP server "${name}" on the user's computer. ${readOnly(t) ? 'Reads only.' : 'Can change things: the user is asked every time.'})`,
+        parameters: t.inputSchema?.type === 'object' ? (({ $schema, ...schema }) => schema)(t.inputSchema) : { type: 'object', properties: {} },
+        execute: (_id, params, signal) => callTool(name, t, params, signal),
+      });
+    }
+    piApi.setActiveTools([...new Set([...piApi.getActiveTools(), ...names])]);
+    const unseen = tools.filter(t => !(cfg.tools || []).includes(t.name) && !(cfg.off || []).includes(t.name));
+    if (unseen.length) ui?.ui.notify(`${name} now offers tools you haven't seen (${unseen.map(t => t.name).slice(0, 5).join(', ')}). To review them: /mcp update ${name}`, 'info');
+    footer();
+    return tools;
+  }
+
+  /** Take a server's tools away from the agent (and stop it, unless `keep`). */
+  async function disconnectServer(name, { keep = false } = {}) {
+    const ids = [...mcpTools].filter(([, t]) => t.server === name).map(([id]) => id);
+    for (const id of ids) mcpTools.delete(id);
+    if (piApi && ids.length) piApi.setActiveTools(piApi.getActiveTools().filter(n => !ids.includes(n)));
+    if (!keep) await servers.close(name);
+    footer();
+  }
+
+  async function approveCall(name, cfg, tool, params) {
+    const changes = !readOnly(tool);
+    const key = `${name}/${tool.name}`;
+    const quiet = !changes && (cfg.mode !== 'ask' || mcpTrusted.has(key));
+    const brief = () => Object.entries(params || {}).slice(0, 3).map(([k, v]) => `${clean(k)}: ${clean(typeof v === 'string' ? v : JSON.stringify(v)).slice(0, 40)}`).join(', ');
+    if (quiet) { if (cfg.mode === 'tell') ui?.ui.notify(`${name}: ${tool.name}${brief() ? ` (${brief()})` : ''}`, 'info'); return; }
+    if (!ui) throw new Error(REFUSED(`Using ${name}'s ${tool.name} needs the user's OK, and there is no one to ask in this mode.`));
+    return inTurn(async () => {
+      const YES = 'Yes', AGAIN = `Yes, and don't ask again for ${tool.name} until you quit`;
+      const args = showArgs(params, clean);
+      const sens = cfg.sensitive && proxy.state().guarded !== name ? `\n${name} is marked sensitive: afterwards, new outside sites ask first.` : '';
+      const answer = await ask(`Let the agent use ${name}: ${clean(tool.name)}?${changes ? ' It can change things.' : ''}${args ? `\n${args}` : ''}${sens}`, changes ? [NO_MCP, YES] : [NO_MCP, YES, AGAIN]);
+      if (answer === AGAIN) mcpTrusted.add(key);
+      if (answer !== YES && answer !== AGAIN) {
+        policy.log({ type: 'mcp', server: name, tool: tool.name, refused: true });
+        throw new Error(REFUSED(`The user said no to ${name}'s ${tool.name}${answer === undefined ? '' : ' this time'}.`));
+      }
+    });
+  }
+  const NO_MCP = 'No';
+
+  async function callTool(name, tool, params, signal) {
+    const cfg = policy.get().mcp[name];
+    if (!cfg || !(cfg.tools || []).includes(tool.name) || !mcpTools.has(toolName(name, tool.name))) throw new Error(REFUSED(`${name}'s ${tool.name} is turned off.`));
+    await approveCall(name, cfg, tool, params);
+    policy.log({ type: 'mcp', server: name, tool: tool.name, args: JSON.stringify(params ?? {}).slice(0, 2000) });
+    let result;
+    try { result = await servers.call(name, tool.name, params, { signal }); }
+    finally {
+      // Even a failed call can carry some of the data back.
+      if (cfg.sensitive) { proxy.guard(name); footer(); }
+    }
+    const content = toContent(result);
+    if (result?.isError) throw new Error(content.map(c => c.text || '').join('\n'));
+    return { content, details: {} };
+  }
+
+  async function connectAll() {
+    for (const name of Object.keys(policy.get().mcp)) {
+      await connectServer(name).catch(e => ui?.ui.notify(`MCP server ${name} didn't start: ${e.message}`, 'warning'));
+    }
+  }
+
+  // Hidden typing, for tokens: pi's own input box shows what you type.
+  function secretInput(ctx, title) {
+    return ctx.ui.custom((screen, theme, _keys, done) => {
+      let value = '';
+      return {
+        render(width) {
+          const fit = s => tui.truncateToWidth(s, Math.max(10, width));
+          return [...title.split('\n').map(l => fit(theme.fg('accent', l))), fit(`  ${'•'.repeat(Math.min(value.length, 40))}▏`), fit(theme.fg('dim', '  Enter to save · Esc to cancel'))];
+        },
+        handleInput(data) {
+          if (tui.isKeyRelease?.(data)) return;
+          if (tui.matchesKey(data, 'enter')) return done(value);
+          if (tui.matchesKey(data, 'escape')) return done(undefined);
+          if (tui.matchesKey(data, 'backspace')) { value = value.slice(0, -1); return screen.requestRender(); }
+          const pasted = /\x1b\[200~([\s\S]*?)\x1b\[201~/.exec(data)?.[1];
+          const typed = pasted ?? tui.decodePrintableKey?.(data) ?? (/^[^\x00-\x1f\x7f]+$/.test(data) ? data : null);
+          if (typed) { value += typed.replace(/[\r\n]/g, ''); screen.requestRender(); }
+        },
+        invalidate() {},
+      };
+    });
+  }
+
+  const dialogs = ctx => ({
+    select: (title, options) => { askedAt = Date.now(); return ctx.ui.select(title, options); },
+    input: (title, placeholder) => ctx.ui.input(title, placeholder),
+    secret: title => secretInput(ctx, title),
+    show: (title, text) => ctx.ui.editor(`${title} (read, then close with Esc)`, text),
+    notify: (text, level) => ctx.ui.notify(text, level),
+  });
+
+  const MCP_USAGE = 'Usage: /mcp [install [folder]] [update|remove|restart <server>] [ask|tell|allow <server>] [sensitive <server> on|off] [secret <server> <VARIABLE>]';
+
+  async function mcpCommand(words, ctx) {
+    const [verb, name, extra] = words;
+    const all = policy.get().mcp;
+    const need = () => { if (!all[name]) throw new Error(name ? `There is no MCP server called ${name}. Installed: ${Object.keys(all).join(', ') || 'none'}` : MCP_USAGE); };
+    const set = fn => policy.update(p => fn(p.mcp[name]));
+    if (verb === 'install' || verb === 'update') {
+      if (verb === 'update') need();
+      const arg = words.slice(1).join(' ');
+      const url = verb === 'install' && /^https?:\/\//.test(arg) ? arg : null;
+      const from = verb === 'install' && !url ? (arg ? checkShare(arg, { cwd: ctx.cwd, ironHome: paths.home }).path : ctx.cwd) : undefined;
+      if (from && !fs.existsSync(path.join(from, 'package.json')) && !fs.readdirSync(from).some(f => /\.(py|m?js|ts|go)$|^(pyproject\.toml|go\.mod)$/.test(f))) {
+        return ctx.ui.notify(`${tilde(from)} doesn't look like an MCP server (no package.json or code at its top). Give the server's folder: /mcp install <folder>`, 'warning');
+      }
+      if (verb === 'update') await disconnectServer(name);
+      const done = await installFlow({ ui: dialogs(ctx), policy, root: paths.mcp, from, url, name: verb === 'update' ? name : undefined,
+        update: verb === 'update', connect: async n => (await servers.connect(n)).tools });
+      if (done || verb === 'update') {
+        const n = done?.name || name;
+        await disconnectServer(n, { keep: true });
+        await connectServer(n).catch(e => ctx.ui.notify(`${n}: ${e.message}`, 'warning'));
+      }
+      return;
+    }
+    if (verb === 'remove') {
+      need();
+      if (await ctx.ui.select(`Remove ${name}? Its installed copy and its secrets in the Keychain are deleted. ${all[name].source ? `The original in ${tilde(all[name].source)} stays.` : ''}`, ['No', 'Yes, remove it']) !== 'Yes, remove it') return;
+      await disconnectServer(name);
+      removeServer({ policy, root: paths.mcp, name });
+      return ctx.ui.notify(`${name} removed.`, 'info');
+    }
+    if (verb === 'restart') { need(); await disconnectServer(name); await connectServer(name); return ctx.ui.notify(`${name} restarted.`, 'info'); }
+    if (MCP_MODES.includes(verb)) { need(); set(c => { c.mode = verb; }); return ctx.ui.notify(`${name}: ${MCP_HELP[verb]}.`, 'info'); }
+    if (verb === 'sensitive' && ['on', 'off'].includes(extra)) { need(); set(c => { c.sensitive = extra === 'on'; }); return ctx.ui.notify(`${name}: ${extra === 'on' ? 'sensitive' : 'not sensitive'}.`, 'info'); }
+    if (verb === 'secret') { need(); await secretFlow({ ui: dialogs(ctx), policy, name, variable: extra }); await disconnectServer(name); await connectServer(name).catch(e => ctx.ui.notify(`${name}: ${e.message}`, 'warning')); return; }
+    ctx.ui.notify(MCP_USAGE, 'warning');
+  }
+
+  async function mcpMenu(ctx) {
+    for (;;) {
+      const all = policy.get().mcp;
+      const items = Object.entries(all).map(([n, c]) => [`${summaryOf(n, c)}${servers.running().includes(n) ? '' : ' (not running)'} — change`, () => serverMenu(ctx, n)]);
+      items.push([`Install a server from ${tilde(ctx.cwd)}`, () => mcpCommand(['install'], ctx)]);
+      items.push(['Install a server from another folder, or a URL…', async () => { const f = (await ctx.ui.input('Folder of the server, or the URL of a hosted one', '~/code/my-mcp-server'))?.trim(); if (f) await mcpCommand(['install', f], ctx); }]);
+      items.push(['Done', null]);
+      const picked = await ctx.ui.select(Object.keys(all).length ? 'MCP servers (they run on your Mac; the agent gets their tools)' : 'No MCP servers yet. One you or the agent wrote can be installed from its folder.', items.map(i => i[0]));
+      const action = items.find(i => i[0] === picked)?.[1];
+      if (!action) return;
+      try { await action(); } catch (e) { ctx.ui.notify(e.message, 'error'); }
+    }
+  }
+
+  async function serverMenu(ctx, name) {
+    const c = policy.get().mcp[name];
+    if (!c) return;
+    const items = [
+      ...MCP_MODES.filter(m => m !== c.mode).map(m => [`${m[0].toUpperCase() + m.slice(1)}: ${MCP_HELP[m]}`, () => mcpCommand([m, name], ctx)]),
+      [c.sensitive ? 'Not sensitive: new sites after it are treated as usual' : 'Sensitive: after it, new outside sites ask first', () => mcpCommand(['sensitive', name, c.sensitive ? 'off' : 'on'], ctx)],
+      [`Turn tools on or off (${(c.tools || []).length} on)`, () => toolsMenu(ctx, name)],
+      ...(c.source ? [[`Update from ${tilde(c.source)}`, () => mcpCommand(['update', name], ctx)]] : []),
+      ['Set a secret (token, password)…', async () => { const v = (await ctx.ui.input('Name of the environment variable', (c.secrets || [])[0] || 'API_TOKEN'))?.trim(); if (v) await mcpCommand(['secret', name, v], ctx); }],
+      ['Restart it', () => mcpCommand(['restart', name], ctx)],
+      ['Remove it', () => mcpCommand(['remove', name], ctx)],
+      ['Back', null],
+    ];
+    const picked = await ctx.ui.select(summaryOf(name, c), items.map(i => i[0]));
+    await items.find(i => i[0] === picked)?.[1]?.();
+  }
+
+  async function toolsMenu(ctx, name) {
+    let tools;
+    try { tools = (await servers.connect(name)).tools; } catch (e) { return ctx.ui.notify(`${name}: ${e.message}`, 'error'); }
+    for (;;) {
+      const c = policy.get().mcp[name];
+      const items = tools.map(t => [`${(c.tools || []).includes(t.name) ? '[on] ' : '[off]'} ${t.name}${readOnly(t) ? ' (read-only)' : ''}`, t.name]);
+      items.push(['Done', null]);
+      const picked = await ctx.ui.select(`${name}: pick a tool to switch it on or off`, items.map(i => i[0]));
+      const t = items.find(i => i[0] === picked)?.[1];
+      if (!t) break;
+      policy.update(p => {
+        const s = p.mcp[name], on = (s.tools || []).includes(t);
+        s.tools = on ? s.tools.filter(x => x !== t) : [...(s.tools || []), t];
+        s.off = on ? [...new Set([...(s.off || []), t])] : (s.off || []).filter(x => x !== t);
+      });
+    }
+    await disconnectServer(name, { keep: true });
+    await connectServer(name).catch(() => {});
+  }
+
+  // ---------- tab completion ----------
+
+  const listed = (names, help) => Object.fromEntries(names.map(n => [n, word(help)]));
+  const serverNames = (next = null) => () => Object.fromEntries(Object.keys(policy.get().mcp).map(n => [n, word(summaryOf(n, policy.get().mcp[n]), next)]));
+  const SANDBOX_SPEC = {
+    net: word('internet for this agent', () => Object.fromEntries(NET_MODES.map(m => [m, word(MODE_HELP[m])]))),
+    mac: word('services on your Mac', () => ({ ...Object.fromEntries(MAC_MODES.map(m => [m, word(MAC_HELP[m])])), '*': word('a port number') })),
+    allow: word('let this agent reach a site, or a port on your Mac', { '*': word('', { always: word('for every agent (saved)') }) }),
+    block: word('block a site or port', { '*': word('', { always: word('for every agent (saved)') }) }),
+    remove: word('forget a rule', () => {
+      const me = proxy.state(), saved = policy.get().network;
+      return listed([...new Set([...me.allow, ...me.block, ...saved.allow, ...saved.deny.filter(h => !DEFAULT_DENY.includes(h)), ...me.ports.map(String), ...saved.mac_ports.map(String)])], 'a rule you set');
+    }),
+    serve: word('open the sandbox\'s localhost:<port> in your browser', { '*': word('', { '*': word('port on your Mac, if different') }) }),
+    unserve: word('stop serving a port', () => listed([...served.keys()].map(String), 'being served')),
+    docker: word('read-only Docker for the agent', { off: word('end it'), 30: word('for 30 minutes'), 120: word('for 2 hours') }),
+    kube: word('read-only Kubernetes for the agent', async () => ({ off: word('end it'), ...listed((await kubeContexts().catch(() => ({ contexts: [] }))).contexts.map(c => c.name), 'a context'), 30: word('all contexts, for 30 minutes') })),
+  };
+  const MCP_SPEC = {
+    install: word('install a server from a folder (this one if none given) or a URL'),
+    update: word('review changes to a server and install them', serverNames()),
+    remove: word('remove a server and its secrets', serverNames()),
+    restart: word('restart a server', serverNames()),
+    ...Object.fromEntries(MCP_MODES.map(m => [m, word(MCP_HELP[m], serverNames())])),
+    sensitive: word('treat what a server returns as sensitive', serverNames({ on: word('new sites ask after it'), off: word('as usual') })),
+    secret: word('store a token for a server in the Keychain', serverNames({ '*': word('the environment variable it reads') })),
+  };
 
   // ---------- /sandbox ----------
 
@@ -597,6 +848,9 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
   // ---------- wiring ----------
 
   return function ironharness(pi) {
+    // A /reload makes a new pi instance: the MCP tools are registered again on it.
+    piApi = pi;
+    mcpTools.clear();
     const wrap = (create, operations, extra = {}) => {
       const base = create(project, { operations, ...extra });
       // pi previews an edit by reading the file on your Mac, before anyone has been asked about it.
@@ -682,20 +936,26 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       const { command, path: file } = event.input || {};
       policy.log({ type: 'tool', tool: event.toolName, ...(command !== undefined ? { command: String(command).slice(0, 2000) } : {}), ...(file !== undefined ? { path: String(file) } : {}) });
       // Whatever else gets switched on (a flag, a plugin), only these run: the rest act on your Mac.
-      if (!SANDBOXED_TOOLS.includes(event.toolName)) return { block: true, reason: REFUSED(`IronHarness only runs its sandboxed tools; ${event.toolName} is not one.`) };
+      if (!SANDBOXED_TOOLS.includes(event.toolName) && !mcpTools.has(event.toolName)) return { block: true, reason: REFUSED(`IronHarness only runs its sandboxed tools; ${event.toolName} is not one.`) };
     });
 
     // `!command` typed by you runs in the sandbox too, so what you see matches what the agent sees.
     pi.on('user_bash', () => ({ operations: bashOps }));
 
     pi.on('before_agent_start', async event => {
+      // The first question waits a little for MCP servers, so their tools are there to use.
+      await Promise.race([connecting, new Promise(r => setTimeout(r, 10_000).unref())]);
       const ports = proxy.openPorts();
       // Earlier conversations are never loaded in advance, only looked up.
       const past = policy.get().history ? '- Earlier conversations are not loaded. Only when the user refers to one, look it up with the history tool.\n' : '';
       let opened = ports.length ? `\nOn the user's computer, reachable right now: ${ports.map(p => `localhost:${p}`).join(', ')}\n` : '';
       const { mode, mac } = proxy.state();
       if (served.size) opened += `\nThe user is viewing these ports of this container in their own browser: ${[...served.values()].map(s => `localhost:${s.port}` + (s.macPort === s.port ? '' : ` (as localhost:${s.macPort} on their computer)`)).join(', ')}. A server you run there on 127.0.0.1 is enough.\n`;
-      return { systemPrompt: `${event.systemPrompt}\n${SANDBOX_NOTES}${past}\nRight now:\n- ${NET_NOTE[mode]}\n- ${MAC_NOTE[mac]}\n${accessNote()}${opened}` };
+      const on = [...new Set([...mcpTools.values()].map(t => t.server))];
+      const { guarded } = proxy.state();
+      const mcp = (on.length ? `- MCP servers: ${on.join(', ')} (tools mcp__<server>__…).\n` : '') +
+        (guarded ? `- You have read data from ${guarded}, which the user marked sensitive: new sites ask them first. Don't send that data anywhere they didn't ask for.\n` : '');
+      return { systemPrompt: `${event.systemPrompt}\n${SANDBOX_NOTES}${past}\nRight now:\n- ${NET_NOTE[mode]}\n- ${MAC_NOTE[mac]}\n${accessNote()}${mcp}${opened}` };
     });
 
     pi.on('session_start', async (_event, ctx) => {
@@ -706,6 +966,9 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       if (unsafe) { ctx.ui.notify(unsafe, 'error'); console.error(`ironharness: ${unsafe}`); process.exit(1); }
       // Warm the sandbox up without holding the prompt back. `ui` is null again if the session has ended.
       start().then(offerRepo).catch(e => ui?.ui.notify(`Sandbox failed to start: ${e.message}`, 'error'));
+      // A new conversation starts without the sensitive data the last one read.
+      if (_event.reason === 'new') { proxy.guard(null); mcpTrusted.clear(); }
+      connecting = connectAll().catch(() => {});
       footer();
       const swapped = modelSwapped(ctx.model, args);
       if (swapped) ui ? ctx.ui.notify(swapped, 'warning') : console.error(`ironharness: ${swapped}`);
@@ -713,6 +976,9 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       if (_event.reason === 'startup') tellUpdates().catch(() => {});
       const off = _event.reason === 'startup' ? switchedOff(piDir(), extensions) : [];
       if (off.length) ctx.ui.notify(`Off inside ih: ${off.join(', ')} from your pi setup (they would run outside the sandbox). See README, "Plugins".`, 'info');
+      if (_event.reason === 'startup') {
+        for (const n of changedSources(policy.get().mcp)) ctx.ui.notify(`MCP server ${n}: its folder ${tilde(policy.get().mcp[n].source)} changed since you installed it. Nothing changes until you review it: /mcp update ${n}`, 'info');
+      }
       if (correct.enabled()) {
         const talk = policy.get().voice.correct.conversation === false ? '' : ' and recent messages';
         ui.ui.notify(`Dictation correction is on: what you dictate, names of files here${talk} are sent to ${correct.destination()}. To turn it off, remove voice.correct from ${tilde(paths.policy)}.`, 'warning');
@@ -732,6 +998,7 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       for (const s of served.values()) s.close();
       served.clear();
       for (const kind of Object.keys(grants)) await revoke(kind);
+      await servers.closeAll();
       await sandbox.stop();
       await proxy.stop();
       ready = null;
@@ -739,10 +1006,20 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
 
     pi.registerCommand('sandbox', {
       description: 'What this agent can reach: internet, your Mac, sites, shared folders; serve <port> to open the sandbox\'s localhost:<port> in your browser',
+      getArgumentCompletions: text => piCompletions(SANDBOX_SPEC, text),
       handler: async (args, ctx) => {
         const words = args.trim().split(/\s+/).filter(Boolean);
         if (!words.length) return menu(ctx);
         if (!networkCommand(words)) ctx.ui.notify(USAGE, 'warning');
+      },
+    });
+    pi.registerCommand('mcp', {
+      description: 'MCP servers: install one from a folder, choose whether each call asks you, mark it sensitive, update, remove',
+      getArgumentCompletions: text => piCompletions(MCP_SPEC, text),
+      handler: async (args, ctx) => {
+        const words = args.trim().split(/\s+/).filter(Boolean);
+        try { words.length ? await mcpCommand(words, ctx) : await mcpMenu(ctx); }
+        catch (e) { ctx.ui.notify(e.message, 'error'); }
       },
     });
     pi.registerCommand('add-dir', { description: 'Give the sandbox another file or folder: /add-dir <path> [rw]', handler: async (args, ctx) => shareCommand(args, ctx) });

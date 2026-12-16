@@ -16,6 +16,7 @@ On a Mac with:
 git clone https://github.com/deankiwi/IronHarness.git ~/ironharness
 cd ~/ironharness && npm link    # puts `ih` on your PATH; keep the folder, `ih` runs from it
 ih doctor                       # checks the above
+ih completion install           # optional: Tab completes ih's commands and options in zsh or bash
 ```
 
 ### Optional: dictation
@@ -84,11 +85,12 @@ would run things on your Mac outside the sandbox (`-e`, `-a`, `--tools` naming o
 
 | Works as usual | Off inside `ih` |
 |---|---|
-| login, `models.json`, settings, themes, prompt templates, your global `AGENTS.md`, sessions | extensions, skills, MCP servers, codemode, project `.pi` settings |
+| login, `models.json`, settings, themes, prompt templates, your global `AGENTS.md`, sessions | extensions, skills, pi's own MCP servers (`mcp.json`), codemode, project `.pi` settings |
 
 The things in the right column would run on your Mac, outside the sandbox. `ih` says at startup what it left off,
 and warns if your default provider disappeared with it. `pi` itself is unaffected. Sessions are shared, so resuming
-an `ih` session with plain `pi` continues it without the sandbox.
+an `ih` session with plain `pi` continues it without the sandbox. For MCP servers inside `ih`, see
+[MCP servers](#mcp-servers).
 
 ### Plugins
 
@@ -112,6 +114,7 @@ act outside the sandbox.
 | connects to a new site | *Let the agent connect to registry.npmjs.org?* This agent / every agent / No |
 | connects to a service on your Mac | *Let the agent connect to port 5432 on your Mac?* |
 | sends a lot of data to a site (512 KB per 10 min) | the connection is cut and you're asked whether to allow more |
+| uses a tool of an [MCP server](#mcp-servers) you installed | *Let the agent use gitlab: list_merge_requests?* with its arguments (unless you chose otherwise) |
 | goes for `~/.ssh`, Keychains, browser profiles, `~/.pi`… | refused, no question |
 
 "No" is highlighted first, so pressing Enter without reading gives nothing away.
@@ -124,6 +127,8 @@ Refusals tell the agent the block is deliberate and not to work around it.
 In the session:
 
 - `/sandbox`: menu for this agent's network and shared folders.
+- `/mcp`: [MCP servers](#mcp-servers) you installed.
+- **Tab** completes `/sandbox` and `/mcp` options as you type, each with a short description.
 - `/add-dir <path> [rw]`: share something before it asks.
 - `!command` runs in the sandbox too.
 - **Hold space** to dictate: words appear in your prompt as you speak, let go to finish, then edit or send. Esc
@@ -262,6 +267,52 @@ Your login still decides what can be read: a filter in front of an admin login i
 your cluster lets you, a service account with the built-in `view` role is stronger, because then the cluster
 itself refuses changes. Container logs and pod logs can contain secrets of their own.
 
+## MCP servers
+
+An MCP server gives the agent tools for one of your services (GitLab, Jira, Confluence…). Inside `ih` it runs on
+your Mac, not in the sandbox, so its token never reaches the agent: the agent only gets the tools, and you choose
+whether each call asks you first.
+
+**Writing one.** Ask the agent to write it in a project (any folder). It can test it inside the sandbox as usual;
+give it a short-lived, read-only token for that, and revoke it afterwards. A tool that only reads should say so
+(`annotations: { readOnlyHint: true }`); every other tool asks you on every call, whatever you choose below.
+
+**Installing it.** In `ih`, in that folder, type `/mcp install` (or `ih mcp install <folder>` from your shell).
+
+1. You're shown its files (and can read every one) and the command that starts it.
+2. On Yes, a copy goes to `~/.ironharness/mcp/<name>/`, where the agent can never reach. What you saw is what
+   runs: the agent can go on changing the original without changing what runs. Its npm packages are fetched
+   fresh with install scripts off; a `node_modules` or `.env` from the project is never copied.
+3. For each environment variable the code reads, you say what it is. A secret (`GITLAB_TOKEN`) is typed hidden and
+   kept in the macOS Keychain; `policy.json` only records its name.
+4. You pick which of its tools to turn on, whether calls **ask** (default), **tell** (a line in the chat) or are
+   **allowed** quietly, and whether what it returns is **sensitive**.
+
+A hosted server works too: `/mcp install https://…` (a token, if it needs one, is sent as a bearer header).
+
+**Sensitive.** Once a sensitive server has returned something, this agent's internet narrows until you quit or
+start `/new`: sites it already had keep working, and anything new asks you, saying the agent has read that data,
+with no "always" option. This holds even with the internet set to `open`. The footer shows `read gitlab: new sites
+ask`.
+
+**Changing it.** If the original changes, `ih` says so at startup; `/mcp update <name>` shows the diff and asks.
+Tools you haven't seen yet start off. `/mcp` is a menu for the rest (mode, sensitive, tools on and off, secrets,
+restart, remove); `ih mcp` does the same from the shell.
+
+| | Inside `ih` | From the shell |
+|---|---|---|
+| install from a folder (or URL) | `/mcp install [folder]` | `ih mcp install <folder>` |
+| review changes and update | `/mcp update gitlab` | `ih mcp update gitlab` |
+| ask / tell / allow | `/mcp ask gitlab` | `ih mcp ask gitlab` |
+| sensitive or not | `/mcp sensitive gitlab on\|off` | `ih mcp sensitive gitlab on\|off` |
+| set a secret | `/mcp secret gitlab GITLAB_TOKEN` | `ih mcp secret gitlab GITLAB_TOKEN` |
+| remove (copy and secrets) | `/mcp remove gitlab` | `ih mcp remove gitlab` |
+
+What to know: an installed server runs with your user's rights on your Mac, like any program you install. Read it
+before saying yes, as you would a script from a colleague. It starts with a plain environment (`PATH`, `HOME` and
+the like, plus its own settings and secrets), not your shell's. Its own network traffic goes straight from your Mac,
+not through the sandbox's filter. Every call (server, tool, arguments) is in the log.
+
 ## Testing models with it
 
 `eval/` runs real tasks through `ih` with real models and reports what passed and where runs got stuck, to tell a
@@ -287,12 +338,14 @@ Docker:    sandbox ── internal network ── gate
   running are undone too (make them after quitting).
 - Tools it installs (`npm -g`, `pip --user`, `uv tool`, `go`/`cargo install`) persist per project in
   `~/.ironharness/tools/projects/`.
-- The only tools are `read`, `write`, `edit`, `bash`, `request_access`, `request_docker`, `request_kubernetes` and
-  `history`. Anything else is refused.
+- The only tools are `read`, `write`, `edit`, `bash`, `request_access`, `request_docker`, `request_kubernetes`,
+  `history`, and the tools you turned on of MCP servers you installed (`mcp__<server>__<tool>`). Anything else is
+  refused.
 - `history` lets the agent look up earlier conversations about the same project: it searches, gets a few short lines
   back, and opens only the part it needs, so a small model isn't swamped. It returns what you and the agent said,
   not tool output, including from plain `pi` sessions in that folder. `"history": false` in `policy.json` turns it off.
-- Settings: `~/.ironharness/policy.json` (allowed and blocked sites, shares, upload limit, dictation, limits).
+- Settings: `~/.ironharness/policy.json` (allowed and blocked sites, shares, upload limit, dictation, limits, MCP
+  servers).
 - Log: `~/.ironharness/log.jsonl`. One line per event, tagged with the agent and project: what each session started
   with, every command and file the agent used (not file contents), connections and your answers, shares, refusals
   and how much was sent to each site. Commands can contain secrets, so treat the log as private. It sits on your

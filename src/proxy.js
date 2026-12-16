@@ -113,6 +113,9 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
     blockedPorts: new Set(),
     served: new Set(),     // ports on this computer that lead back into the sandbox (/sandbox serve)
     services: new Set(),   // IronHarness's own read-only filters you approved (Docker, Kubernetes)
+    // What sensitive data this agent has read (an MCP server's name), or null. While set, only sites
+    // already allowed pass, even with the internet "open": anything new asks, so nothing slips out unseen.
+    guarded: null,
   };
   const pending = new Map();      // id -> { id, host, port, mac, key, ts, waiters, timer }
   const blocks = [];              // timestamps of recent refusals, for escalation + alerts
@@ -149,7 +152,8 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
     if (me.mode !== 'open' && !p.ports.includes(port)) return { action: 'deny', reason: 'port' };
     if (anyMatch(p.deny, host)) return { action: 'deny', reason: 'deny-list' };
     if (anyMatch(me.block, host)) return { action: 'deny', reason: 'user-deny' };
-    if (me.mode === 'open' || anyMatch(me.allow, host) || (me.mode === 'ask' && anyMatch(p.allow, host))) return { action: 'pass' };
+    if (anyMatch(me.allow, host) || (me.mode !== 'locked' && (me.guarded || me.mode === 'ask') && anyMatch(p.allow, host))) return { action: 'pass' };
+    if (me.mode === 'open' && !me.guarded) return { action: 'pass' };
     return me.mode === 'locked' ? { action: 'deny', reason: 'locked' } : { action: 'pending' };
   }
 
@@ -244,6 +248,8 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
 
   function setMode(next) { me.mode = next; log({ mode: next }); recheck(); }
   function setMac(next) { me.mac = next; log({ mac: next }); recheck(); }
+  /** Mark this agent as having read sensitive data (`what` names it), or clear that with null. */
+  function guard(what) { if (me.guarded === what) return; me.guarded = what; log({ guarded: what }); recheck(); }
   /** Open or close one of IronHarness's own filters on this computer (see cluster.js). */
   function service(port, open) { open ? me.services.add(port) : me.services.delete(port); log({ service: port, open }); recheck(); }
   const servicePorts = () => [...me.services].sort((a, b) => a - b);
@@ -266,7 +272,7 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
     ev.emit('rules');
   }
 
-  const state = () => ({ mode: me.mode, mac: me.mac, allow: [...me.allow], block: [...me.block], ports: [...me.ports] });
+  const state = () => ({ mode: me.mode, mac: me.mac, allow: [...me.allow], block: [...me.block], ports: [...me.ports], guarded: me.guarded });
 
   /** Ports on this computer that have been opened by number (not just covered by "all"). */
   function openPorts() {
@@ -410,7 +416,7 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
 
   Object.defineProperty(ev, 'port', { get: () => server?.address()?.port });
   return Object.assign(ev, {
-    decide, set, setMode, setMac, setServed, state, openPorts, raiseBudget, service, servicePorts,
+    decide, set, setMode, setMac, guard, setServed, state, openPorts, raiseBudget, service, servicePorts,
     listPending: () => [...pending.values()].map(({ id, host, port, mac, ts }) => ({ id, host, port, mac, ts })),
     async start() {
       server = http.createServer(onRequest);

@@ -168,3 +168,24 @@ test('a Mac port that leads back into the sandbox is never reachable from it', a
   open.setServed([]);
   assert.match(await open.try(mac), /^hello localhost:/);
 });
+
+test('after sensitive data comes in, only sites already allowed pass, even with the internet open', async t => {
+  const { agent, policy, mac } = await setup(t);
+  saveRule(policy, 'saved.internal', 'allow');
+  const open = await agent({ mode: 'open', mac: 'all', allow: [A] });
+  assert.equal(await open.try(site(B)), 'allowed');
+  open.guard('gitlab');
+  assert.equal(open.state().guarded, 'gitlab');
+  assert.equal(await open.try(site(A)), 'allowed', 'given to this agent');
+  assert.equal(await open.try(site('saved.internal')), 'allowed', 'saved for every agent');
+  assert.equal(await open.try(site(B)), 'pending-timeout', 'anything new asks');
+  assert.match(await open.try(mac), /^hello localhost:/, 'your Mac is not the internet');
+  const seen = answer(open, 'session');
+  assert.equal(await open.try(site(B)), 'allowed', 'yes still works');
+  assert.deepEqual(seen, [B]);
+  open.guard(null);
+  assert.equal(await open.try(site('new.internal')), 'allowed', 'cleared again');
+  const locked = await agent({ mode: 'locked', allow: [A] });
+  locked.guard('gitlab');
+  assert.equal(await locked.try(site('saved.internal')), 'locked', 'locked stays locked');
+});

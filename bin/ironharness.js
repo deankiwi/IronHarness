@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { homePaths } from '../src/home.js';
 import { checkShare, within } from '../src/paths.js';
@@ -32,13 +33,20 @@ Saved for every agent (running ones pick changes up):
   ih sites                     show them
   ih allow|block|remove <site or mac:PORT>
 
+MCP servers (they run on this Mac; the agent gets their tools, and asks first if you like):
+  ih mcp                       list them
+  ih mcp install <folder|url>  review and install one (inside ih: /mcp install)
+  ih mcp update|remove <name>  ih mcp ask|tell|allow <name>  ih mcp secret <name> <VARIABLE>
+
   ih auth login      sign in (pi's own sign-in)
   ih doctor          check Node, pi, Docker, settings and voice
   ih updates         is there a newer pi, or newer tools than the agent has?
   ih build           rebuild the sandbox image (--pull for fresh packages)
   ih voice-setup     download the local speech model for dictation
+  ih completion      tab completion for your shell: ih completion install
 
-Inside:  hold space to dictate · /sandbox this agent's network and sharing · /add-dir <path> [rw]`;
+Inside:  hold space to dictate · /sandbox this agent's network and sharing · /mcp servers · /add-dir <path> [rw]
+         Tab completes their options.`;
 
 const die = msg => { console.error(`ih: ${msg}`); process.exit(1); };
 // whisper.cpp's speech models (OpenAI's Whisper, converted by the whisper.cpp project), pinned to one
@@ -140,7 +148,7 @@ async function run(args) {
     return piSdk.main(args);
   }
   // Anything else after our flags would be sent to the model as a question.
-  if (['install', 'uninstall', 'update', 'list', 'config', 'mcp'].includes(args[0]) && !isFolder(args[0])) die(`that is a pi command: run \`pi ${args.join(' ')}\` instead. (Plugins are off inside ih; see "Plugins" in the README.)`);
+  if (['install', 'uninstall', 'update', 'list', 'config'].includes(args[0]) && !isFolder(args[0])) die(`that is a pi command: run \`pi ${args.join(' ')}\` instead. (Plugins are off inside ih; see "Plugins" in the README.)`);
   const network = networkFlags(args);
   const unsafeArg = unsafeFlag(args);
   if (unsafeArg) die(unsafeArg);
@@ -166,9 +174,11 @@ async function run(args) {
   const { createExtension } = await import('../src/extension.js');
   const factory = createExtension({ piSdk, tui, paths, project, repo, network, env: gitIdentity(), args, extensions });
   setupCli();
-  // Only IronHarness's sandboxed tools exist: no other extensions (MCP, codemode, …) unless you
-  // listed them, no project .pi config, no skills (their files live outside the sandbox).
-  await piSdk.main(['--no-extensions', '--no-approve', '--no-skills', '--tools', SANDBOXED_TOOLS.join(','), ...extensions.flatMap(e => ['-e', e]), ...args],
+  // Only IronHarness's sandboxed tools exist: no other extensions (pi's own MCP, codemode, …) unless
+  // you listed them, no project .pi config, no skills (their files live outside the sandbox).
+  // mcp__* lets pi declare the tools of MCP servers you installed with /mcp; IronHarness registers
+  // those itself, and refuses any other tool call (see tool_call in extension.js).
+  await piSdk.main(['--no-extensions', '--no-approve', '--no-skills', '--tools', [...SANDBOXED_TOOLS, 'mcp__*'].join(','), ...extensions.flatMap(e => ['-e', e]), ...args],
     { extensionFactories: [{ name: 'ironharness', hidden: true, factory }] });
 }
 
@@ -180,8 +190,169 @@ async function editSaved(list, [target]) {
   console.log(`${target}: ${list ? `${list}ed` : 'removed'} (saved for every agent)`);
 }
 
+// ---------- asking in the terminal (for `ih mcp …`) ----------
+
+function terminalUi() {
+  // One reader for every question, so answers piped in all arrive.
+  let rl = null, muted = false;
+  const reader = () => {
+    if (rl) return rl;
+    rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: !!process.stdin.isTTY });
+    const write = rl._writeToOutput?.bind(rl);
+    // Hidden typing for secrets: show a dot per key instead.
+    if (write) rl._writeToOutput = s => muted && !/^\r?\n$/.test(s) ? process.stdout.write(s.includes(':') ? s : '•'.repeat([...s].length)) : write(s);
+    const lines = [];
+    let waiter = null;
+    rl.on('line', l => waiter ? (waiter(l), waiter = null) : lines.push(l));
+    rl.on('close', () => { waiter?.(undefined); waiter = null; rl.closed = true; });
+    rl.next = q => { process.stdout.write(q); return lines.length ? Promise.resolve(lines.shift()) : rl.closed ? Promise.resolve(undefined) : new Promise(r => { waiter = r; }); };
+    return rl;
+  };
+  const question = q => reader().next(q);
+  return {
+    close: () => rl?.close(),
+    async select(title, options) {
+      console.log(`\n${title}`);
+      options.forEach((o, i) => console.log(`  ${i + 1}. ${o}`));
+      for (;;) {
+        const a = await question(`Choose 1-${options.length} [1]: `);
+        if (a === undefined) return undefined;
+        const n = Number(a.trim() || 1);
+        if (options[n - 1]) return options[n - 1];
+      }
+    },
+    async input(title) { return question(`${title}: `); },
+    async secret(title) {
+      process.stdout.write(`${title}: `);
+      muted = true;
+      try { return await question(''); } finally { muted = false; if (process.stdin.isTTY) process.stdout.write('\n'); }
+    },
+    async show(title, text) {
+      if (process.stdout.isTTY) spawnSync('less', ['-R', '-P', `${title.replace(/[?:.%\\]/g, '')} (q to close)`], { input: text, stdio: ['pipe', 'inherit', 'inherit'] });
+      else console.log(`${title}\n${text}`);
+    },
+    notify(text, level) { console.log(`${level === 'error' ? 'ih: ' : ''}${text}`); },
+  };
+}
+
+// ---------- tab completion for your shell ----------
+
+async function shellSpec() {
+  const { word, DIRS } = await import('../src/complete.js');
+  const { MODES, MODE_HELP, summaryOf } = await import('../src/mcp.js');
+  const { DEFAULT_DENY } = await import('../src/policy.js');
+  const policy = () => createPolicy(homePaths()).get();
+  const servers = (next = null) => () => Object.fromEntries(Object.entries(policy().mcp).map(([n, c]) => [n, word(summaryOf(n, c), next)]));
+  const contexts = () => {
+    try { return execFileSync('kubectl', ['config', 'get-contexts', '-o', 'name'], { stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }).toString().split('\n').filter(Boolean); }
+    catch { return []; }
+  };
+  const list = (names, help, next = null) => Object.fromEntries(names.map(n => [n, word(help, next)]));
+  const top = () => ({ ...flags(), [DIRS]: word('') });
+  const flags = () => ({
+    '--net': word('internet for this agent', { off: word('no internet', top), locked: word('only --allow sites, never asks', top), ask: word('asks about new sites (default)', top), open: word('any website', top) }),
+    '--mac': word('services on this Mac', { off: word('none', top), ask: word('asks for each port (default)', top), all: word('every port', top), '*': word('ports, e.g. 5432,3000', top) }),
+    '--allow': word('sites this agent may use without asking', { '*': word('', top) }),
+    '--docker': word('read-only Docker, without asking', { on: word('until you quit', top), 30: word('minutes', top), 120: word('minutes', top) }),
+    '--kube': word('read-only Kubernetes, without asking', () => ({ all: word('every context', top), ...list(contexts(), 'context', top) })),
+    '-c': word('continue the last session', top), '-r': word('pick an earlier session', top), '-p': word('one-off question, then exit', { '*': word('', top) }),
+    '--model': word('model to use', { '*': word('', top) }), '--provider': word('provider to use', { '*': word('', top) }),
+    '--thinking': word('thinking level', list(['off', 'minimal', 'low', 'medium', 'high', 'xhigh'], 'level', top)),
+  });
+  const mcpNames = servers();
+  return () => ({
+    sites: word('show saved sites'),
+    allow: word('allow a site for every agent', { '*': word('') }), block: word('block a site for every agent', { '*': word('') }),
+    remove: word('forget a saved site', () => { const n = policy().network; return list([...n.allow, ...n.deny.filter(h => !DEFAULT_DENY.includes(h)), ...n.mac_ports.map(p => `mac:${p}`)], 'saved'); }),
+    mcp: word('MCP servers', {
+      list: word('list them'), install: word('review and install a server from a folder, or a hosted one by URL', { [DIRS]: word('') }),
+      update: word('review changes and install them', mcpNames), remove: word('remove a server and its secrets', mcpNames),
+      ...Object.fromEntries(MODES.map(m => [m, word(MODE_HELP[m], mcpNames)])),
+      sensitive: word('after it, new outside sites ask first', servers({ on: word('sensitive'), off: word('not sensitive') })),
+      secret: word('store a token in the Keychain', servers({ '*': word('environment variable') })),
+    }),
+    auth: word('sign in (pi)', { login: word('sign in to a provider') }),
+    doctor: word('check Node, pi, Docker, settings'), updates: word('newer pi or tools?'),
+    build: word('rebuild the sandbox image', { '--pull': word('with fresh packages') }), 'voice-setup': word('download the speech model'),
+    completion: word('tab completion for your shell', { install: word('add it to your shell (zsh or bash)'), zsh: word('print the zsh script'), bash: word('print the bash script') }),
+    help: word('show help'),
+    ...top(),
+  });
+}
+
+/** Add tab completion to your shell's startup file, once. */
+function installCompletion() {
+  const shell = path.basename(process.env.SHELL || 'zsh');
+  if (!['zsh', 'bash'].includes(shell)) die(`tab completion is for zsh and bash; your shell is ${shell}`);
+  const paths = homePaths();
+  const script = path.join(paths.home, `completion.${shell}`);
+  const rc = path.join(process.env.HOME, shell === 'zsh' ? '.zshrc' : '.bashrc');
+  const line = `[ -f ${JSON.stringify(script)} ] && source ${JSON.stringify(script)}  # ih tab completion`;
+  const have = fs.existsSync(rc) ? fs.readFileSync(rc, 'utf8') : '';
+  if (!have.includes(script)) fs.appendFileSync(rc, `${have && !have.endsWith('\n') ? '\n' : ''}${line}\n`);
+  // The script itself is written fresh each time, so `ih completion install` also updates it.
+  return { script, rc, shell, added: !have.includes(script) };
+}
+
 const commands = {
   async help() { console.log(HELP); },
+  async __complete(words) {
+    const { shellCompletions } = await import('../src/complete.js');
+    const out = await shellCompletions(await shellSpec(), words.length ? words : ['']);
+    if (out) console.log(out);
+  },
+  async completion([what]) {
+    const { ZSH, BASH } = await import('../src/complete.js');
+    if (what === 'zsh') return void process.stdout.write(ZSH);
+    if (what === 'bash') return void process.stdout.write(BASH);
+    if (what !== 'install') die('usage: ih completion install | zsh | bash');
+    const { script, rc, shell, added } = installCompletion();
+    fs.writeFileSync(script, shell === 'zsh' ? ZSH : BASH);
+    console.log(added ? `Added to ${rc}. Open a new terminal (or: source ${rc}), then try: ih <Tab>` : `Already in ${rc}; refreshed ${script}.`);
+  },
+  async mcp([verb = 'list', name, extra]) {
+    const mcp = await import('../src/mcp.js');
+    const paths = homePaths();
+    const policy = createPolicy(paths);
+    if (policy.problem()) die(policy.problem());
+    const all = policy.get().mcp;
+    if (verb === 'list') {
+      if (!Object.keys(all).length) return console.log('No MCP servers yet. Install one from its folder: ih mcp install <folder> (or /mcp install inside ih)');
+      for (const [n, c] of Object.entries(all)) console.log(mcp.summaryOf(n, c));
+      const changed = mcp.changedSources(all);
+      if (changed.length) console.log(`\nChanged since you installed them: ${changed.join(', ')}. Review with: ih mcp update <name>`);
+      return;
+    }
+    const need = () => { if (!all[name]) die(name ? `there is no MCP server called ${name}` : `usage: ih mcp ${verb} <name>`); };
+    const servers = mcp.createServers({ root: paths.mcp, config: () => policy.get().mcp, log: e => policy.log(e) });
+    const ui = terminalUi();
+    try {
+      if (verb === 'install' || verb === 'update') {
+        if (verb === 'install' && !name) die('usage: ih mcp install <folder or https URL> [name]');
+        if (verb === 'update') need();
+        const url = verb === 'install' && /^https?:\/\//.test(name) ? name : undefined;
+        const from = verb === 'install' && !url ? checkShare(name, { ironHome: paths.home }).path : undefined;
+        await mcp.installFlow({ ui, policy, root: paths.mcp, from, url, name: verb === 'update' ? name : extra, update: verb === 'update',
+          connect: async n => (await servers.connect(n)).tools });
+      } else if (verb === 'remove') {
+        need();
+        mcp.removeServer({ policy, root: paths.mcp, name });
+        console.log(`${name} removed, with its secrets in the Keychain.`);
+      } else if (mcp.MODES.includes(verb)) {
+        need();
+        policy.update(p => { p.mcp[name].mode = verb; });
+        console.log(`${name}: ${mcp.MODE_HELP[verb]}`);
+      } else if (verb === 'sensitive' && ['on', 'off'].includes(extra)) {
+        need();
+        policy.update(p => { p.mcp[name].sensitive = extra === 'on'; });
+        console.log(`${name}: ${extra === 'on' ? 'sensitive' : 'not sensitive'}`);
+      } else if (verb === 'secret') {
+        need();
+        await mcp.secretFlow({ ui, policy, name, variable: extra });
+        console.log('Saved. Running ih sessions pick it up when you /mcp restart it.');
+      } else die('usage: ih mcp [list | install <folder> [name] | update|remove <name> | ask|tell|allow <name> | sensitive <name> on|off | secret <name> <VARIABLE>]');
+    } finally { ui.close(); await servers.closeAll(); }
+  },
   async allow(args) { await editSaved('allow', args); },
   async block(args) { await editSaved('block', args); },
   async remove(args) { await editSaved(null, args); },

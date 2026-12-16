@@ -21,6 +21,7 @@ export function homePaths(home = process.env.IRONHARNESS_HOME || path.join(os.ho
     log: path.join(home, 'log.jsonl'),
     tools: path.join(home, 'tools'),   // persistent tool installs, /ih/tools in the sandbox
     models: path.join(home, 'models'), // whisper.cpp speech models
+    mcp: path.join(home, 'mcp'),       // MCP servers you installed, as you approved them
   };
   for (const d of [p.home, p.tools, p.models]) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
   return p;
