@@ -17,9 +17,10 @@ import { createVoice } from './voice.js';
 import { createDictation, replaceBefore } from './dictation.js';
 import { createCorrector } from './correct.js';
 import { vocabulary, recentMessages } from './vocab.js';
-import { holdForAnswers } from './hold.js';
+import { holdForAnswers, refusedHint } from './hold.js';
 import { checkShare, realPath, within } from './paths.js';
 import { unsafeProjectFiles } from './guard.js';
+import { createDockerAccess, createKubeAccess, dockerFiles, kubeContexts, kubeFiles } from './cluster.js';
 
 export const TOOLS = SANDBOXED_TOOLS;
 
@@ -51,6 +52,11 @@ Your tools (bash, read, write, edit) run inside a Linux container on the user's 
 - git hooks (also a core.hooksPath folder such as .husky) and .git/config are read-only (so e.g. "git remote add" and "git push -u" fail). Your commits already carry the user's git
   name and email; don't set an identity. There is no apt or sudo; install tools with npm install -g,
   pip install --user, uv tool install, go install or cargo install (they persist between sessions).
+- The user's Docker and Kubernetes are not visible by default. If the task needs them (find a database
+  container and its port, read pod status or logs), call request_docker or request_kubernetes: once the user
+  agrees, the docker and kubectl commands here work read-only for a limited time (kubectl with the user's
+  context names; switch with --context or "kubectl config use-context"). To connect to a port a container
+  publishes on the user's computer, run "ih-forward <port>".
 - If something is refused, do not look for another route. Say what you needed and why, and let the user decide.
 - Do not send the user's files or code anywhere unless they asked for exactly that.
 - Do not open .env or other files of secrets unless the task needs it, and don't print what is in them.
@@ -120,6 +126,13 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
         await proxy.start();
         sandbox.forward(proxy.openPorts());
         await sandbox.start({ port: proxy.port, token });
+        // Access given with ih --docker / --kube applies from the start, without a question.
+        const given = (kind, how) => how().catch(e => {
+          const text = `${LABEL[kind]} access from the command line failed: ${e.message}`;
+          ui ? ui.ui.notify(text, 'error') : console.error(`ironharness: ${text}`);
+        });
+        if (network.docker !== undefined) await given('docker', () => grant('docker', { minutes: network.docker }));
+        if (network.kube !== undefined) await given('kube', async () => grant('kube', { minutes: FOREVER, ...await pickContexts(network.kube) }));
         const { mode, mac, allow, ports } = proxy.state();
         policy.log({ type: 'start', mode, mac, allow, ports, shares: Object.fromEntries(sandbox.mounts) });
       })();
@@ -140,6 +153,7 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
     if (ports.length) parts.push(`localhost ${ports.map(p => ':' + p).join(' ')} → Mac`);
     if (served.size) parts.push(`serving ${[...served.values()].map(s => s.macPort === s.port ? ':' + s.port : `:${s.macPort}←:${s.port}`).join(' ')}`);
     if (extra > 0) parts.push(`+${extra} shared`);
+    for (const [kind, g] of Object.entries(grants)) parts.push(`${kind === 'docker' ? 'docker' : 'k8s'} read (${g.until ? left(g) : 'session'})`);
     const wideOpen = mode === 'open' || mac === 'all';
     ui.ui.setStatus('ironharness', ui.ui.theme.fg(wideOpen ? 'warning' : 'dim', parts.join(' · ')));
   }
@@ -259,7 +273,13 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       await start();
       // A resumed session can come from another folder; it gets the same checks as any other path.
       if (!sandbox.modeOf(cwd)) cwd = await access(cwd, 'rw');
-      return holdForAnswers(proxy, () => sandbox.shell(command, cwd, { onData, signal, timeout }), { signal, onData });
+      // Keep the end of the output, to notice "connection refused" on a port that isn't forwarded.
+      let tail = '';
+      const seen = d => { tail = (tail + d.toString()).slice(-20_000); onData?.(d); };
+      const result = await holdForAnswers(proxy, () => sandbox.shell(command, cwd, { onData: seen, signal, timeout }), { signal, onData });
+      const hint = !signal?.aborted && refusedHint(tail, [...proxy.openPorts(), ...proxy.servicePorts()]);
+      if (hint) onData?.(Buffer.from(`\n[IronHarness] ${hint}\n`));
+      return result;
     },
   };
 
@@ -304,9 +324,98 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
 
   // Opened ports answer on the sandbox's own localhost, so ordinary docs and defaults work.
   proxy.on('rules', () => {
-    sandbox.forward(proxy.openPorts()).catch(() => {});
+    sandbox.forward([...proxy.openPorts(), ...proxy.servicePorts()]).catch(() => {});
     footer();
   });
+
+  // ---------- Docker and Kubernetes, read-only, for a while ----------
+
+  const grants = {};          // 'docker' | 'kube' -> { access, until, timer, what }
+  const LABEL = { docker: 'Docker', kube: 'Kubernetes' };
+  const FOREVER = 0;
+  const forwardAll = () => sandbox.forward([...proxy.openPorts(), ...proxy.servicePorts()]);
+  const left = g => g.until ? `${Math.max(1, Math.round((g.until - Date.now()) / 60_000))} min left` : 'until you quit';
+
+  async function revoke(kind, why = '') {
+    const g = grants[kind];
+    if (!g) return false;
+    delete grants[kind];
+    clearTimeout(g.timer);
+    proxy.service(g.access.port, false);
+    await g.access.stop().catch(() => {});
+    await sandbox.provide(Object.fromEntries(Object.keys(g.files).map(f => [f, null])));
+    policy.log({ type: 'access', kind, open: false, why });
+    footer();
+    if (why) ui?.ui.notify(`${LABEL[kind]} access for the agent ended (${why}).`, 'info');
+    return true;
+  }
+
+  /** Open read-only access. `minutes` 0 means until you quit. */
+  async function grant(kind, { minutes, contexts, current }) {
+    await revoke(kind);
+    const onRequest = r => policy.log({ type: 'access', kind, ...r });
+    const access = kind === 'docker' ? await createDockerAccess({ onRequest }) : await createKubeAccess({ contexts, onRequest });
+    const files = kind === 'docker' ? dockerFiles(access.port, access.token) : kubeFiles(access.port, access.token, contexts, current);
+    proxy.service(access.port, true);
+    await forwardAll();
+    await sandbox.provide(files);
+    const g = grants[kind] = { access, files, contexts, until: minutes ? Date.now() + minutes * 60_000 : 0, what: contexts?.map(c => c.name) };
+    if (minutes) { g.timer = setTimeout(() => revoke(kind, 'time is up'), minutes * 60_000); g.timer.unref?.(); }
+    policy.log({ type: 'access', kind, open: true, minutes, contexts: g.what });
+    footer();
+    return g;
+  }
+
+  const DURATIONS = { 'Yes, for 30 minutes': 30, 'Yes, for 2 hours': 120, 'Yes, until you quit': FOREVER };
+
+  /** Ask, then grant. Returns the grant, or null. */
+  function askAccess(kind, { contexts, current, reason }) {
+    return inTurn(async () => {
+      if (grants[kind] && (kind === 'docker' || contexts.every(c => grants.kube.what.includes(c.name)))) return grants[kind];
+      if (!ui || refused.has(`access:${kind}`)) return null;
+      // Asking for another context keeps the ones already given.
+      if (kind === 'kube' && grants.kube) contexts = [...contexts, ...grants.kube.contexts.filter(c => !contexts.some(n => n.name === c.name))];
+      const body = kind === 'docker'
+        ? 'It can list and inspect containers, images, networks and volumes and read logs (inspect shows containers\' environment, so passwords set there).\nIt cannot start, stop, change or exec into anything.'
+        : `Contexts: ${contexts.map(c => clean(c.name)).join(', ')}\nIt can list and read resources and logs, except Secrets. It cannot change anything, exec into pods or port-forward.`;
+      const NO = 'No';
+      const answer = await ask(`Let the agent read your ${LABEL[kind]}, read-only?\n${body}${reason ? `\nAgent says: "${clean(reason).slice(0, 200)}"` : ''}`, [NO, ...Object.keys(DURATIONS)]);
+      if (!answer || answer === NO) {
+        if (answer === NO) refused.add(`access:${kind}`);
+        policy.log({ type: 'access', kind, refused: true });
+        return null;
+      }
+      return grant(kind, { minutes: DURATIONS[answer], contexts, current });
+    });
+  }
+
+  /** The contexts named (or all), checked against your kubeconfig. */
+  async function pickContexts(names) {
+    const { contexts, current } = await kubeContexts();
+    if (!contexts.length) throw new Error('There are no contexts in your kubeconfig.');
+    const want = (names || []).filter(Boolean);
+    const unknown = want.filter(n => !contexts.some(c => c.name === n));
+    if (unknown.length) throw new Error(`No such context: ${unknown.join(', ')}. The user's contexts are: ${contexts.map(c => c.name).join(', ')}`);
+    return { contexts: want.length ? contexts.filter(c => want.includes(c.name)) : contexts, current };
+  }
+
+  function accessNote() {
+    const d = grants.docker, k = grants.kube;
+    return `- Docker: ${d ? `read-only access (${left(d)}); the docker command works.` : 'no access; ask with request_docker if the task needs it.'}\n` +
+      `- Kubernetes: ${k ? `read-only access (${left(k)}) to contexts ${k.what.join(', ')}; kubectl works, Secrets excluded.` : 'no access; ask with request_kubernetes if the task needs it.'}\n`;
+  }
+
+  async function accessCommand(kind, arg, ctx) {
+    if (arg === 'off') return ctx.ui.notify(await revoke(kind) ? `${LABEL[kind]} access ended.` : `The agent has no ${LABEL[kind]} access.`, 'info');
+    try {
+      await start();
+      const minutes = /^\d+$/.test(arg || '') ? Number(arg) : FOREVER;
+      const picked = kind === 'kube' ? await pickContexts(arg && !/^\d+$/.test(arg) ? arg.split(',') : null) : {};
+      refused.delete(`access:${kind}`);
+      const g = await grant(kind, { minutes, ...picked });
+      ctx.ui.notify(`${LABEL[kind]}: read-only for the agent (${left(g)})${g.what ? `, contexts ${g.what.join(', ')}` : ''}. /sandbox ${kind} off to end it.`, 'info');
+    } catch (e) { ctx.ui.notify(`${LABEL[kind]}: ${e.message}`, 'error'); }
+  }
 
   // ---------- /sandbox ----------
 
@@ -315,7 +424,7 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
     ask: 'saved sites pass, anything new asks', open: 'any website',
   };
   const MAC_HELP = { off: 'nothing on your Mac', listed: 'only chosen ports', ask: 'asks for each port', all: 'every port on your Mac' };
-  const USAGE = 'Usage: /sandbox [net off|locked|ask|open] [mac off|ask|all|<port>] [allow|block <site> [always]] [remove <site|port>] [serve <port> [mac-port]] [unserve <port>]';
+  const USAGE = 'Usage: /sandbox [net off|locked|ask|open] [mac off|ask|all|<port>] [allow|block <site> [always]] [remove <site|port>] [serve <port> [mac-port]] [unserve <port>] [docker [minutes|off]] [kube [context,…|minutes|off]]';
 
   // ---------- /sandbox serve: the sandbox's localhost:<port> on your Mac ----------
 
@@ -379,6 +488,7 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
     else if (verb === 'remove' && arg) setRule(arg, null);
     else if (verb === 'serve' && validPort(arg) && (!extra || validPort(extra))) startServing(+arg, +(extra || arg));
     else if (verb === 'unserve' && validPort(arg)) stopServing(+arg);
+    else if (verb === 'docker' || verb === 'kube') accessCommand(verb, arg, ui);
     else return false;
     return true;
   }
@@ -415,6 +525,7 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       for (const h of saved.allow) rule(`Allowed (saved): ${h}`, h);
       for (const n of saved.mac_ports) rule(`Allowed (saved): Mac port ${n}`, `mac:${n}`);
       for (const h of saved.deny.filter(h => !DEFAULT_DENY.includes(h))) rule(`Blocked (saved): ${h}`, h);
+      for (const [kind, g] of Object.entries(grants)) items.push([`${LABEL[kind]}: read-only (${left(g)}) — end it`, () => revoke(kind)]);
       for (const s of served.values()) items.push([`Serving: localhost:${s.macPort} on your Mac → sandbox :${s.port} — stop`, () => stopServing(s.macPort)]);
       items.push(['Open a sandbox port in your browser…', async () => {
         const [port, macPort = port] = ((await ctx.ui.input('Port in the sandbox (and, if different, the port to use on your Mac)', '3000'))?.trim() || '').split(/\s+/);
@@ -519,6 +630,38 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       },
     });
 
+    pi.registerTool({
+      name: 'request_docker',
+      label: 'Request Docker access',
+      description: "Ask the user for read-only access to their Docker (containers, images, networks, volumes, logs), for example to find a database container and the port it publishes. Afterwards the docker command works in bash for a limited time; it cannot change anything.",
+      parameters: { type: 'object', properties: { reason: { type: 'string', description: 'One short sentence shown to the user' } } },
+      async execute(_id, params) {
+        await start();
+        const g = await askAccess('docker', { reason: params.reason });
+        if (!g) throw new Error(REFUSED('The user has not given Docker access.'));
+        return { content: [{ type: 'text', text: `Docker is readable now (${left(g)}): use docker ps, docker inspect, docker logs and so on in bash. Changes are refused. ` +
+          'A port a container publishes (e.g. 0.0.0.0:54322->5432/tcp) is on the user\'s computer: run "ih-forward 54322", then connect to localhost:54322.' }], details: {} };
+      },
+    });
+
+    pi.registerTool({
+      name: 'request_kubernetes',
+      label: 'Request Kubernetes access',
+      description: "Ask the user for read-only access to their Kubernetes clusters (the contexts in their kubeconfig). Afterwards kubectl works in bash for a limited time: get, describe, logs, events. Secrets, exec, port-forward and any change are refused. Leave contexts out to ask for all of them.",
+      parameters: { type: 'object', properties: {
+        contexts: { type: 'array', items: { type: 'string' }, description: 'Context names, if you know which you need' },
+        reason: { type: 'string', description: 'One short sentence shown to the user' },
+      } },
+      async execute(_id, params) {
+        await start();
+        const picked = await pickContexts(params.contexts);
+        const g = await askAccess('kube', { ...picked, reason: params.reason });
+        if (!g) throw new Error(REFUSED('The user has not given Kubernetes access.'));
+        return { content: [{ type: 'text', text: `kubectl works now, read-only (${left(g)}). Contexts: ${g.what.join(', ')}; ` +
+          `current: ${JSON.parse(g.files['.kube/config'])['current-context']}. Switch with --context <name> or kubectl config use-context <name>. Secrets, exec and port-forward are refused.` }], details: {} };
+      },
+    });
+
     if (policy.get().history) pi.registerTool({
       name: 'history',
       label: 'Past conversations',
@@ -552,7 +695,7 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       let opened = ports.length ? `\nOn the user's computer, reachable right now: ${ports.map(p => `localhost:${p}`).join(', ')}\n` : '';
       const { mode, mac } = proxy.state();
       if (served.size) opened += `\nThe user is viewing these ports of this container in their own browser: ${[...served.values()].map(s => `localhost:${s.port}` + (s.macPort === s.port ? '' : ` (as localhost:${s.macPort} on their computer)`)).join(', ')}. A server you run there on 127.0.0.1 is enough.\n`;
-      return { systemPrompt: `${event.systemPrompt}\n${SANDBOX_NOTES}${past}\nRight now:\n- ${NET_NOTE[mode]}\n- ${MAC_NOTE[mac]}\n${opened}` };
+      return { systemPrompt: `${event.systemPrompt}\n${SANDBOX_NOTES}${past}\nRight now:\n- ${NET_NOTE[mode]}\n- ${MAC_NOTE[mac]}\n${accessNote()}${opened}` };
     });
 
     pi.on('session_start', async (_event, ctx) => {
@@ -588,6 +731,7 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       await ready?.catch(() => {}); // don't tear down half-started containers
       for (const s of served.values()) s.close();
       served.clear();
+      for (const kind of Object.keys(grants)) await revoke(kind);
       await sandbox.stop();
       await proxy.stop();
       ready = null;

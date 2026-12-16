@@ -25,6 +25,8 @@ Network, for this agent only:
   --net off|locked|ask|open    internet: none | only --allow sites | ask about new ones (default) | anything
   --mac off|ask|all|5432,3000  services on this Mac (default: ask about each port)
   --allow github.com,pypi.org  sites this agent may use without asking
+  --docker on|<minutes>        read-only Docker access without asking (otherwise the agent asks)
+  --kube all|<context,…>       read-only Kubernetes access to those contexts, no Secrets
 
 Saved for every agent (running ones pick changes up):
   ih sites                     show them
@@ -112,7 +114,13 @@ function networkFlags(args) {
   };
   const net = take('--net').pop(), mac = take('--mac').pop();
   const allow = take('--allow').flatMap(v => v.split(',')).filter(Boolean);
+  const docker = take('--docker').pop(), kube = take('--kube').pop();
   const out = { allow };
+  if (docker !== undefined) {
+    if (docker !== 'on' && !/^\d+$/.test(docker)) die('--docker must be on (until you quit) or a number of minutes');
+    out.docker = docker === 'on' ? 0 : Number(docker);
+  }
+  if (kube !== undefined) out.kube = kube === 'all' ? [] : kube.split(',').filter(Boolean);
   if (net !== undefined) { if (!NET_MODES.includes(net)) die(`--net must be one of: ${NET_MODES.join(', ')}`); out.mode = net; }
   if (mac !== undefined) {
     if (/^\d+(,\d+)*$/.test(mac)) { out.ports = mac.split(',').map(Number); if (net === 'locked') out.mac = 'listed'; }

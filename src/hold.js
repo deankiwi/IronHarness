@@ -11,6 +11,25 @@ const OUTCOMES = {
   'pending-timeout': q => `The user has not answered about ${name(q)}, so it was not allowed. Stop and ask them.`,
 };
 
+// "Connection refused" on localhost, as curl, psql, node, redis-cli and friends print it.
+const REFUSED_AT = [
+  /ECONNREFUSED (?:127\.0\.0\.1|::1|\[::1\]|localhost):(\d+)/,
+  /(?:localhost|127\.0\.0\.1|::1)"?\)?,? port (\d+)[^\n]*?(?:Connection refused|Couldn't connect|failed to connect)/i,
+  /(?:localhost|127\.0\.0\.1|\[::1\]):(\d+)[^\n]*?(?:Connection refused|Couldn't connect|refused)/i,
+];
+
+/**
+ * A hint for when a command found nothing on localhost:<port>: the service may be on the user's
+ * computer, which only ih-forward makes reachable. Null if there is nothing to say.
+ */
+export function refusedHint(output, forwarded = []) {
+  const ports = new Set();
+  for (const re of REFUSED_AT) for (const m of String(output).matchAll(new RegExp(re, 'g' + re.flags.replace('g', '')))) ports.add(Number(m[1]));
+  const missing = [...ports].filter(p => p > 0 && p < 65536 && !forwarded.includes(p));
+  if (!missing.length) return null;
+  return missing.map(p => `Nothing is listening on localhost:${p} inside this sandbox. If that service runs on the user's computer (a port a Docker container publishes, say), run "ih-forward ${p}" once and try again.`).join('\n[IronHarness] ');
+}
+
 /**
  * Run one command; don't return until every network question open by the end of it is answered.
  * `proxy` emits 'pending' and 'resolved' and has listPending().

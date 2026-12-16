@@ -225,6 +225,48 @@ open runs in your browser, outside the sandbox, with your browser's network and 
 Agents don't affect each other's rules, but saved lists (`always` / `ih allow`) are shared. Agents in the same
 folder also share its files and the tools installed for that project.
 
+## Docker and Kubernetes (read-only)
+
+The agent sees neither by default. When a task needs them (find the Postgres container and its port, check why a
+pod restarts) it calls `request_docker` or `request_kubernetes`, and you're asked:
+
+```
+Let the agent read your Docker, read-only?
+  No · Yes, for 30 minutes · Yes, for 2 hours · Yes, until you quit
+```
+
+Afterwards `docker` and `kubectl` work in the sandbox as usual, for that long:
+
+- **Docker:** list and inspect containers, images, networks and volumes; read logs, `top` and stats. Nothing that
+  starts, stops, changes, copies files out of or execs into a container. `docker inspect` shows a container's
+  environment, so a password set there (`POSTGRES_PASSWORD`) is visible: that is usually the point.
+- **Kubernetes:** your own context names, so `kubectl --context work get pods` and `kubectl config use-context`
+  work. Everything you can read, except Secrets; no exec, attach, port-forward or proxy, and no changes.
+
+To connect to what it found, the agent still runs `ih-forward <port>` for the port a container publishes on your Mac.
+A refused `docker exec` tells it so, and so does a command that gets *connection refused* on a localhost port that
+isn't forwarded (small models otherwise give up there: see `eval/FINDINGS.md`).
+
+| | Inside `ih` | When starting |
+|---|---|---|
+| give it now, without being asked | `/sandbox docker [minutes]`, `/sandbox kube [context,… \| minutes]` | `ih --docker on\|<minutes>`, `ih --kube all\|<context,…>` |
+| take it back | `/sandbox docker off`, `/sandbox kube off` (or from the `/sandbox` menu) | |
+
+How: your Docker socket and kubeconfig never enter the sandbox. A filter in pi's process on your Mac answers only
+this grant's random token, passes reads (GET) on an allowlist and refuses the rest. For Kubernetes, `kubectl proxy
+--context <name>` runs on your Mac with your own login (sign-in plugins included) and the filter sits in front of
+it. When the time is up, or you quit, the filter closes and the sandbox's configs are removed. Every request is in
+the log.
+
+Your login still decides what can be read: a filter in front of an admin login is only as good as its rules. If
+your cluster lets you, a service account with the built-in `view` role is stronger, because then the cluster
+itself refuses changes. Container logs and pod logs can contain secrets of their own.
+
+## Testing models with it
+
+`eval/` runs real tasks through `ih` with real models and reports what passed and where runs got stuck, to tell a
+model's limits from things IronHarness can help with. See `eval/README.md`.
+
 ## How it works
 
 ```
@@ -245,7 +287,8 @@ Docker:    sandbox ── internal network ── gate
   running are undone too (make them after quitting).
 - Tools it installs (`npm -g`, `pip --user`, `uv tool`, `go`/`cargo install`) persist per project in
   `~/.ironharness/tools/projects/`.
-- The only tools are `read`, `write`, `edit`, `bash`, `request_access` and `history`. Anything else is refused.
+- The only tools are `read`, `write`, `edit`, `bash`, `request_access`, `request_docker`, `request_kubernetes` and
+  `history`. Anything else is refused.
 - `history` lets the agent look up earlier conversations about the same project: it searches, gets a few short lines
   back, and opens only the part it needs, so a small model isn't swamped. It returns what you and the agent said,
   not tool output, including from plain `pi` sessions in that folder. `"history": false` in `policy.json` turns it off.

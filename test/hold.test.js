@@ -54,3 +54,15 @@ test('nothing is added when nothing was asked, and interrupting does not wait', 
   await r.result;
   assert.equal(r.out, '');
 });
+
+test('connection refused on a localhost port that is not forwarded gets an ih-forward hint', async () => {
+  const { refusedHint } = await import('../src/hold.js');
+  const psql = 'psql: error: connection to server at "127.0.0.1", port 32792 failed: Connection refused\n\tIs the server running on that host';
+  assert.match(refusedHint(psql), /localhost:32792[\s\S]*ih-forward 32792/);
+  assert.match(refusedHint('psql: error: connection to server at "localhost" (::1), port 5432 failed: Connection refused'), /ih-forward 5432/);
+  assert.match(refusedHint("curl: (7) Failed to connect to localhost port 3000 after 0 ms: Couldn't connect to server"), /ih-forward 3000/);
+  assert.match(refusedHint('Error: connect ECONNREFUSED 127.0.0.1:6379'), /ih-forward 6379/);
+  assert.equal(refusedHint(psql, [32792]), null, 'already forwarded: the service itself is down');
+  assert.equal(refusedHint('all good'), null);
+  assert.equal(refusedHint('connect ECONNREFUSED 10.0.0.5:5432'), null, 'not localhost');
+});

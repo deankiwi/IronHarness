@@ -1,3 +1,7 @@
+# Only the docker client, from Docker's official image: no daemon, and nothing to talk to until you
+# approve read-only access (request_docker).
+FROM docker:29.4-cli AS dockercli
+
 # The sandbox the agent's commands run in. Built once with network access; at run time it has none
 # except through your approvals. pi itself runs on your Mac, not in here.
 FROM node:24-bookworm-slim
@@ -14,6 +18,15 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 RUN pip install --no-cache-dir --break-system-packages uv
+
+# Clients for read-only access you approve (request_docker, request_kubernetes); they hold no credentials.
+COPY --from=dockercli /usr/local/bin/docker /usr/local/bin/docker
+ARG TARGETARCH
+ARG KUBECTL=v1.36.2
+RUN arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
+ && curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL}/bin/linux/${arch}/kubectl" \
+ && echo "$(curl -fsSL "https://dl.k8s.io/release/${KUBECTL}/bin/linux/${arch}/kubectl.sha256")  /usr/local/bin/kubectl" | sha256sum -c - \
+ && chmod 755 /usr/local/bin/kubectl
 
 RUN npm install -g --ignore-scripts --no-audit --no-fund pnpm typescript tsx \
  && npm cache clean --force

@@ -11,6 +11,14 @@ import { startMockModel, mockPiDir } from './helpers/mock-model.js';
 
 const IH = fileURLToPath(new URL('../bin/ironharness.js', import.meta.url));
 const have = (cmd, args) => { try { execFileSync(cmd, args, { stdio: 'ignore' }); return true; } catch { return false; } };
+// A context whose cluster answers (e.g. OrbStack's or kind's), for the Kubernetes test; or false.
+const kube = (() => {
+  try {
+    const name = execFileSync('kubectl', ['config', 'current-context'], { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
+    execFileSync('kubectl', ['--context', name, 'get', 'ns', 'default', '--request-timeout=5s'], { stdio: 'ignore' });
+    return name;
+  } catch { return false; }
+})();
 const skip = !have('docker', ['info']) ? 'Docker is not running' : !have('pi', ['--version']) ? 'pi is not installed' : false;
 
 test('ih end to end', { skip, timeout: 600_000 }, async t => {
@@ -36,7 +44,7 @@ test('ih end to end', { skip, timeout: 600_000 }, async t => {
   const bash = command => ih(tool('bash', { command }));
 
   await t.test('only the sandboxed tools exist', async () => {
-    assert.match(await ih('/tools'), /TOOLS read,write,edit,bash,request_access,history\s*$/);
+    assert.match(await ih('/tools'), /TOOLS read,write,edit,bash,request_access,request_docker,request_kubernetes,history\s*$/);
   });
   await t.test('pi flags that would reach your Mac are refused', async () => {
     for (const flags of [['--tools', 'read,grep'], ['--approve'], ['-e', 'x.ts']]) await assert.rejects(ihWith(flags, 'hello'), /ih: /);
@@ -109,11 +117,31 @@ test('ih end to end', { skip, timeout: 600_000 }, async t => {
       const local = `curl -sS --noproxy "*" http://localhost:${port}/ ; curl -sS -g --noproxy "*" "http://[::1]:${port}/"`;
       assert.match(await ihWith(['--mac', String(port)], tool('bash', { command: local })), /from-the-macfrom-the-mac/);
       assert.doesNotMatch(await bash(local), /from-the-mac/, 'not without opening it');
+      // ...and the agent is told how to open it.
+      assert.match(await bash(`curl -sS --noproxy "*" http://localhost:${port}/ 2>&1; true`), new RegExp(`\\[IronHarness\\] Nothing is listening on localhost:${port}[\\s\\S]*ih-forward ${port}`));
       // A raw TCP client, as a database driver would be.
       const raw = `ih-forward ${port} 7000 2>&1; curl -sS --noproxy "*" http://localhost:7000/`;
       assert.match(await ihWith(['--mac', 'all'], tool('bash', { command: raw })), /from-the-mac/);
       assert.doesNotMatch(await ihWith(['--mac', 'off'], tool('bash', { command: raw })), /from-the-mac/);
     } finally { service.close(); }
+  });
+  await t.test('Docker: no access by default; read-only once given', async () => {
+    // Its own throwaway container, so even a broken filter could only touch that.
+    const target = `ih-e2e-target-${process.pid}`;
+    execFileSync('docker', ['run', '-d', '--rm', '--name', target, '--label', 'ironharness=e2e', 'node:24-bookworm-slim', 'sleep', '300'], { stdio: 'ignore' });
+    try {
+      assert.doesNotMatch(await bash('docker ps --format "{{.Names}}" 2>&1'), new RegExp(target));
+      const out = await ihWith(['--docker', 'on'], tool('bash', { command: `docker ps --format "{{.Names}}" | grep ${target}; docker inspect --format "{{.Name}}" ${target}; docker stop ${target} 2>&1; docker exec ${target} true 2>&1` }));
+      assert.ok(out.includes(target), out);
+      assert.equal((out.match(/Blocked by IronHarness/g) || []).length, 2, out);
+      assert.ok(execFileSync('docker', ['ps', '--format', '{{.Names}}']).toString().includes(target), 'still running');
+    } finally { execFileSync('docker', ['rm', '-f', target], { stdio: 'ignore' }); }
+  });
+  await t.test('Kubernetes: read-only through kubectl proxy, no Secrets', { skip: kube ? false : 'no Kubernetes cluster answers' }, async () => {
+    const out = await ihWith(['--kube', kube], tool('bash', { command: 'kubectl config get-contexts -o name; kubectl get ns -o name | grep default; kubectl get secrets -A 2>&1; kubectl create ns ih-e2e-should-not-exist 2>&1' }));
+    assert.ok(out.includes(kube) && out.includes('namespace/default'), out);
+    assert.equal((out.match(/Blocked by IronHarness/g) || []).length, 2, out);
+    assert.throws(() => execFileSync('kubectl', ['--context', kube, 'get', 'ns', 'ih-e2e-should-not-exist'], { stdio: 'ignore' }));
   });
   await t.test('--net locked allows only what you name', async () => {
     const check = tool('bash', { command: 'for h in example.com example.org; do curl -s -o /dev/null -w "$h=%{http_code} " https://$h; done; true' });

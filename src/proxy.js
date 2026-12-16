@@ -112,6 +112,7 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
     ports: new Set((settings.ports || []).map(Number)),
     blockedPorts: new Set(),
     served: new Set(),     // ports on this computer that lead back into the sandbox (/sandbox serve)
+    services: new Set(),   // IronHarness's own read-only filters you approved (Docker, Kubernetes)
   };
   const pending = new Map();      // id -> { id, host, port, mac, key, ts, waiters, timer }
   const blocks = [];              // timestamps of recent refusals, for escalation + alerts
@@ -129,6 +130,8 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
 
   function macRule(port) {
     const yes = { action: 'allow', reason: 'mac', addr: 'localhost', mac: true };
+    // Approved separately, whatever the Mac setting; each needs its own token as well.
+    if (me.services.has(port)) return { ...yes, addr: '127.0.0.1' };
     // Going out to it would only come back in, round and round.
     if (me.served.has(port)) return { action: 'deny', reason: 'served' };
     if (me.mac === 'off') return { action: 'deny', reason: 'mac-off' };
@@ -241,6 +244,9 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
 
   function setMode(next) { me.mode = next; log({ mode: next }); recheck(); }
   function setMac(next) { me.mac = next; log({ mac: next }); recheck(); }
+  /** Open or close one of IronHarness's own filters on this computer (see cluster.js). */
+  function service(port, open) { open ? me.services.add(port) : me.services.delete(port); log({ service: port, open }); recheck(); }
+  const servicePorts = () => [...me.services].sort((a, b) => a - b);
   /** Ports on this computer that lead into the sandbox: the agent can't reach those as services. */
   function setServed(ports) { me.served = new Set(ports.map(Number)); recheck(); }
 
@@ -404,7 +410,7 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
 
   Object.defineProperty(ev, 'port', { get: () => server?.address()?.port });
   return Object.assign(ev, {
-    decide, set, setMode, setMac, setServed, state, openPorts, raiseBudget,
+    decide, set, setMode, setMac, setServed, state, openPorts, raiseBudget, service, servicePorts,
     listPending: () => [...pending.values()].map(({ id, host, port, mac, ts }) => ({ id, host, port, mac, ts })),
     async start() {
       server = http.createServer(onRequest);

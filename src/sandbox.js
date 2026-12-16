@@ -213,6 +213,7 @@ export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag(
   let active = 0, idle = [], lock = Promise.resolve();
   let wanted = [];                 // ports on your computer that should answer on the sandbox's localhost
   const forwarding = new Set();
+  const homeFiles = new Map();     // path under /home/node -> content: configs IronHarness puts there (home is emptied on restart)
 
   const mountKey = () => JSON.stringify([...mounts]);
 
@@ -284,6 +285,15 @@ export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag(
     }
   }
 
+  // Write (or, for null, remove) files in the sandbox's home folder.
+  async function writeHome(entries) {
+    for (const [rel, content] of entries) {
+      const file = path.posix.join('/home/node', rel);
+      const script = content === null ? 'rm -f "$1"' : 'mkdir -p "$(dirname "$1")" && umask 077 && cat > "$1"';
+      await docker(['exec', '-i', `${name}-${generation}`, 'sh', '-c', script, 'sh', file], { input: content ?? '' }).catch(() => {});
+    }
+  }
+
   // (Re)start the sandbox if it isn't running with the current mounts. Waits for running commands.
   function ensure() {
     const run = lock.then(async () => {
@@ -299,6 +309,7 @@ export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag(
       startedKey = key;
       forwarding.clear();
       await syncForwards();
+      await writeHome(homeFiles);
     });
     lock = run.catch(() => {});
     return run;
@@ -337,6 +348,13 @@ export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag(
       return run;
     },
     unshare(p) { return mounts.delete(p); },
+    /** Put files in the sandbox's home folder (paths relative to it), or take them away with null. */
+    provide(files) {
+      for (const [rel, content] of Object.entries(files)) content === null ? homeFiles.delete(rel) : homeFiles.set(rel, content);
+      const run = lock.then(() => alive(box) ? writeHome(Object.entries(files)) : null);
+      lock = run.catch(() => {});
+      return run;
+    },
 
     /** Connect the network: everything goes to the proxy on this Mac's `port`, authenticated by `token`. */
     async start({ port, token, to = `host.docker.internal:${port}` }) {
