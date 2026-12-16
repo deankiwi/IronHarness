@@ -6,7 +6,7 @@ import path from 'node:path';
 import { cleanPath, realPath, within } from './paths.js';
 
 const NAME = '@earendil-works/pi-coding-agent';
-const OLDEST = [1, 0], NEWEST_TESTED = [1, 8];
+const OLDEST = [1, 0], NEWEST_TESTED = [1, 10];
 // IronHarness's own tools: the first four act in the sandbox, the last two only ever ask you or read
 // this project's past conversations.
 export const SANDBOXED_TOOLS = ['read', 'write', 'edit', 'bash', 'request_access', 'history'];

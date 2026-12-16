@@ -10,7 +10,7 @@ On a Mac with:
 
 - **Node 22.19 or later**
 - **OrbStack or Docker Desktop**, running
-- **pi 1.x** (`npm install -g @earendil-works/pi-coding-agent`; tested with 1.8)
+- **pi 1.x** (`npm install -g @earendil-works/pi-coding-agent`; tested with 1.10)
 
 ```sh
 git clone https://github.com/deankiwi/IronHarness.git ~/ironharness
