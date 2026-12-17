@@ -27,3 +27,38 @@ machine would still be useful, as long as you approve each one.
 - Ask for every command (show host and command), with maybe "always allow this command on this host".
 - Only hosts you have listed; log everything like the network log.
 - Look at what the network proxy and "services on the Mac" already do, and reuse that approach.
+
+## From Dean's own backlog (moved here 17 Dec 2026)
+
+Grouped by how soon Dean wanted them when they moved.
+
+### Next
+- IronHarness: as easy to install and update as pi. #ironharness #work
+  - Dean, 17 Dec: someone new should be able to paste one `curl … | bash` line and have it work. After that, `ih update` gets them everything.
+  - **Install script** (`install.sh` in the repo; the repo is public, so curl can fetch it from GitHub): check for what's needed (Node, pi, Docker etc.) and say how to get anything missing; clone the latest release tag; run `npm link`; build the sandbox image; ask "Turn on Tab completion?" (and other optional extras); finish with `ih doctor`.
+  - **`ih update`**: move to the newest release tag (stop if the folder has local changes); `ih build` only if `docker/` changed; refresh Tab completion if it's on; update pi if it's older than the tested version; finish with `ih doctor` and say what changed. Don't ask setup questions again. Instead, list short tips for optional things that are off or broken, e.g. "Tab completion is off: run `ih completion install`".
+  - **Update notice**: at startup, check GitHub for a newer release tag (at most once a day, like the pi check) and say "IronHarness 0.5.0 is out: run `ih update`". `"updates": false` in `policy.json` turns it off, like the other checks.
+  - Means tagging releases (`v0.4.0` …) from now on, so users get tested versions, not every push to main.
+  - Today `ih update` gives a confusing "that's a pi command" message (`bin/ironharness.js:135`), and `ih updates` only reports.
+- IronHarness: clearer example when sharing a folder from `/sandbox`. #ironharness
+  - The prompt says `Path to share (add " rw" to allow changes)`, with `~/Documents/notes` as the example (`src/extension.js:428`). It's unclear where "rw" goes. Show it in the example, e.g. `~/Documents/notes rw` for read and write, or just the path for read-only.
+  - Also Tab-complete paths in that prompt: type `~/Doc` or end with `/`, press Tab, and see the folders there. It's a plain `ctx.ui.input` today, so check whether pi's input can do completion.
+- IronHarness: Tab autocomplete in the terminal for `ih` (subcommands, flags, folder paths). #ironharness
+  - There's no shell completion yet. Probably an `ih completion zsh` command that `ih doctor` or the README tells you to add to `~/.zshrc`.
+- IronHarness: give dictation correction the text already in the prompt box, so a name or folder you typed helps fix what you then say. #ironharness
+  - Today whisper.cpp (local) gets a vocabulary prompt; the optional correction model (`voice.correct`, `src/correct.js`) gets the transcript, vocabulary and recent messages, but not the prompt box. Send it as a spelling hint only, and feed its words into the vocabulary for whisper and `objection()` too.
+- IronHarness bug: dictation sometimes types "(silence)" in brackets when nothing was said. #ironharness
+  - `cleanTranscript` in `src/voice.js:26` already strips `[BLANK_AUDIO]` and lowercase `(silence)`, but not mixed case like `(Silence)` or `[Silence]`. Likely the cause: make it ignore case, and check what whisper actually printed.
+- IronHarness: ask before the agent reads earlier conversations. #ironharness
+  - Today the `history` tool (added 7 Dec, `src/history.js`) runs with no question asked. Instead, show a prompt like the network one (`src/extension.js:280`): No / Yes / Always for this project, with what it's searching for.
+- IronHarness: when the agent gets "connection refused" (ECONNREFUSED / errno 111) on `localhost:<port>`, add a hint to the result: nothing is listening in the sandbox, so it may be on the user's Mac; run `ih-forward <port>` to ask for it. #ironharness
+  - The agent's prompt already mentions `ih-forward` (`src/extension.js:44`), but it didn't make the link from the error. Bash results already get `[IronHarness]` lines added (`src/hold.js`), so append one there. Only when that port isn't already forwarded.
+  - Seen 2026-12-15: an agent told Dean to run `ih-forward` himself. The hint must say "run it yourself with bash; it is not for the user". Likely confusion: the same prompt has `/sandbox serve`, which the *user* types. Label each one as "you run" or "the user types".
+  - Test it on a weak local model (around 35B MoE, through an OpenAI-compatible server; see README "models.json") as well as a strong one. Weak models are the ones that get this wrong.
+- IronHarness: approval modes for commands, switchable any time with one key (like Shift+Tab in Claude Code). #ironharness
+  - Modes: ask for every command; auto-accept allowlisted commands; accept everything (needs a better name than "YOLO").
+  - When asked, offer: yes once / yes for similar commands this session / always.
+  - Hard part: chained commands (`&&`, `;`, pipes, `$(…)`) make it hard to say what "similar" means. Needs a lot of edge cases and tests.
+- IronHarness: auto mode: a second LLM decides whether a command is fine to auto-accept, given some of the chat as context. #ironharness
+  - Hard line to walk: if it flags too much it's unusable. Start lenient and tune it over time.
+  - User picks which model does the judging.
