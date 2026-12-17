@@ -4,6 +4,40 @@
 like plain `pi` (your login, models, sessions and keybindings), but the model's commands and file access run in a
 locked-down container, and anything beyond your project folder is asked for right in the terminal.
 
+## In pictures
+
+```mermaid
+flowchart LR
+  you(["You"]) -- "asks for a change" --> agent["AI agent"]
+  subgraph box["Docker sandbox"]
+    agent --> project["Your project<br/>works freely"]
+  end
+  agent -- "wants a website<br/>or another file" --> ask{"Asks you"}
+  ask -- "Yes" --> ok["Goes ahead"]
+  ask -- "No" --> no["Blocked"]
+  agent -- "wants your passwords<br/>or keys" --> never["Always blocked"]
+```
+
+The agent tries to reach Google. Nothing leaves until you answer, and **No** is already picked:
+
+![Let the agent connect to www.google.com? No / Yes, this agent until you quit / Yes, every agent from now on](docs/images/ask-website.png)
+
+You say No. The agent is told to stop trying:
+
+![The user did not allow www.google.com. Blocked for this agent.](docs/images/said-no.png)
+
+It wants a file from your Downloads folder. You pick **Yes, for this session**:
+
+![Let the agent read ~/Downloads/budget.txt? Yes, for this session is picked](docs/images/ask-file-yes.png)
+
+Now it can read that file, and only that one:
+
+![read ~/Downloads/budget.txt shows the file's contents](docs/images/read-file.png)
+
+It goes for your SSH key. Refused, no question asked:
+
+![~/.ssh/id_ed25519 is in a protected location. IronHarness never shares such places.](docs/images/refused.png)
+
 ## Install
 
 On a Mac with:
