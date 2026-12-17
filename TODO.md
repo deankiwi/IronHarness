@@ -40,6 +40,7 @@ Grouped by how soon Dean wanted them when they moved.
   - **Update notice**: at startup, check GitHub for a newer release tag (at most once a day, like the pi check) and say "IronHarness 0.5.0 is out: run `ih update`". `"updates": false` in `policy.json` turns it off, like the other checks.
   - Means tagging releases (`v0.4.0` …) from now on, so users get tested versions, not every push to main.
   - Today `ih update` gives a confusing "that's a pi command" message (`bin/ironharness.js:135`), and `ih updates` only reports.
+- IronHarness README: a more accurate "In pictures" diagram. Show the Docker container and the proxy layer, and don't make it look like a locked box: a container shares the Mac's kernel, it isn't a VM (no need to explain that in the README). The simple one is fine for now (Dean, review 17 Dec). #ironharness
 - IronHarness: clearer example when sharing a folder from `/sandbox`. #ironharness
   - The prompt says `Path to share (add " rw" to allow changes)`, with `~/Documents/notes` as the example (`src/extension.js:428`). It's unclear where "rw" goes. Show it in the example, e.g. `~/Documents/notes rw` for read and write, or just the path for read-only.
   - Also Tab-complete paths in that prompt: type `~/Doc` or end with `/`, press Tab, and see the folders there. It's a plain `ctx.ui.input` today, so check whether pi's input can do completion.
