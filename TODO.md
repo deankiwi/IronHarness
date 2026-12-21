@@ -33,6 +33,13 @@ machine would still be useful, as long as you approve each one.
 Grouped by how soon Dean wanted them when they moved.
 
 ### Next
+- IronHarness: work's internal sites should just work, with no JSON editing and no `--insecure`. #ironharness #work
+  - Dean, 21 Dec: reaching an internal Confluence took a code fix, a hand-edited `network.lan` and `curl --insecure`. Too much work for someone setting up.
+  - **Ask instead of refuse:** when a name resolves to a private address, show the usual question saying so ("confluence.example.com is on your work network: allow?"). "Always" saves it to `network.lan`. Locked mode still refuses. Never for addresses on this computer.
+  - **Trust the Mac's certificates automatically:** the sandbox only trusts public CAs, so company sites fail TLS. At startup, export the certificates the Mac trusts beyond the defaults (IT-installed roots: `security trust-settings-export` for the admin and user domains, plus those certificates from the System keychain), add them to the sandbox's bundle and point `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE` and `GIT_SSL_CAINFO` at it. A `network.ca_certs` list of extra `.pem` files for anything the Keychain doesn't have.
+  - **MCP servers on the Mac:** Node ignores the Keychain, so give them the same certificates (`NODE_EXTRA_CA_CERTS`, or `--use-system-ca`).
+  - **Tell the agent not to use `--insecure`:** when TLS fails, it should stop and say which certificate is missing, not switch checks off.
+  - **`ih doctor`:** for each site in `network.lan`, check it resolves and its certificate is trusted inside the sandbox, and say what to do if not.
 - IronHarness: as easy to install and update as pi. #ironharness #work
   - Dean, 17 Dec: someone new should be able to paste one `curl … | bash` line and have it work. After that, `ih update` gets them everything.
   - **Install script** (`install.sh` in the repo; the repo is public, so curl can fetch it from GitHub): check for what's needed (Node, pi, Docker etc.) and say how to get anything missing; clone the latest release tag; run `npm link`; build the sandbox image; ask "Turn on Tab completion?" (and other optional extras); finish with `ih doctor`.
