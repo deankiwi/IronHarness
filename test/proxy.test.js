@@ -111,6 +111,21 @@ test('a public name that points at your computer is refused, even when open', as
   assert.equal(await open.try(site(A)), 'rebind');
 });
 
+test('internal sites listed under network.lan may resolve to the LAN, never to your computer', async t => {
+  let addr = '10.255.255.1';
+  const { agent, policy } = await setup(t, {}, { lookup: async () => [addr] });
+  const open = await agent({ mode: 'open', mac: 'off' });
+  assert.equal(await open.try(site('wiki.corp.example.com')), 'rebind');
+  policy.update(p => { p.network.lan = ['*.corp.example.com']; });
+  assert.equal(await open.try(site('wiki.corp.example.com')), 'allowed');
+  assert.equal(await open.try(site('corp.example.com')), 'rebind', 'the pattern covers subdomains only');
+  addr = '127.0.0.1';
+  assert.equal(await open.try(site('wiki.corp.example.com')), 'rebind');
+  const locked = await agent({ mode: 'locked', mac: 'off' });
+  addr = '10.255.255.1';
+  assert.equal(await locked.try(site('wiki.corp.example.com')), 'locked', 'listing it does not allow it');
+});
+
 test('saved changes from elsewhere apply to running agents and cut open connections', async t => {
   const { agent, policy, port } = await setup(t);
   const proxy = await agent({ mac: 'ask' });

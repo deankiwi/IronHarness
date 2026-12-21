@@ -26,7 +26,7 @@ const WATCH_MS = 1000;
 const REASONS = {
   'deny-list': 'the user has blocked this host', 'network-off': 'the user has turned the network off',
   'locked': 'this session is locked to sites the user chose in advance, so no question was shown to them', 'mac-off': "the user has not opened that port on their computer",
-  'port': 'only web ports are allowed', 'dns-fail': 'the name does not resolve', 'rebind': 'it resolves to a private address',
+  'port': 'only web ports are allowed', 'dns-fail': 'the name does not resolve', 'rebind': 'it resolves to a private address (if it is an internal site, the user can list it under network.lan in ~/.ironharness/policy.json)',
   'user-deny': 'the user said no', 'pending-timeout': 'the user has not approved it yet', 'upload-budget': 'it has received more data than the upload limit allows',
   'proxy-auth': 'bad proxy credentials',
   'served': "that port on the user's computer shows this sandbox's own localhost (the user is viewing it there); use localhost:<port> directly",
@@ -169,7 +169,8 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
     catch { return { action: 'deny', reason: 'dns-fail' }; }
     if (!addrs.length) return { action: 'deny', reason: 'dns-fail' };
     // DNS rebinding guard: a name must not quietly lead to this computer or, if public-looking, the LAN.
-    if (!isLocalName(host) && addrs.some(isPrivateIP)) return { action: 'deny', reason: 'rebind' };
+    // Sites you listed under network.lan (your work's internal sites) may lead to the LAN, never to this computer.
+    if (!isLocalName(host) && !anyMatch(saved().lan, host) && addrs.some(isPrivateIP)) return { action: 'deny', reason: 'rebind' };
     if (addrs.some(isMyAddress)) return { action: 'deny', reason: 'rebind' };
     return { action: 'allow', reason: me.mode, addr: addrs[0] };
   }
