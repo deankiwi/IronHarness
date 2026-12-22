@@ -105,6 +105,9 @@ when the sandbox image is more than 30 days old. `ih updates` shows the details 
 Nothing is installed for you. To check, package names are sent to registry.npmjs.org and pypi.org, at most once a
 day; set `"updates": false` in `policy.json` (or `PI_OFFLINE=1`) to stop that. Go and Rust tools aren't checked.
 
+**To update IronHarness itself:** `git pull` in the folder you cloned (`~/ironharness`), then start a new `ih`
+session; sessions already open keep the old code. There is no `ih update` or `ih upgrade` yet.
+
 ## Use it
 
 ```sh
@@ -409,4 +412,5 @@ Docker:    sandbox ── internal network ── gate
 - Sharing something new restarts the sandbox: background processes stop and `/tmp` is emptied.
 - `.env` files inside the project are visible to the agent, as with any coding agent.
 
-`npm test` runs unit tests and an end-to-end test (real pi and Docker, scripted model).
+`npm test` runs unit tests and end-to-end tests (real pi and Docker, scripted model). The end-to-end tests are
+skipped, not failed, when pi or Docker is missing, so check the skip count before trusting a pass.
