@@ -418,6 +418,8 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
   Object.defineProperty(ev, 'port', { get: () => server?.address()?.port });
   return Object.assign(ev, {
     decide, set, setMode, setMac, guard, setServed, state, openPorts, raiseBudget, service, servicePorts,
+    /** Would connecting there raise a question right now? Looks nothing up. */
+    wouldAsk: (host, port) => rule(normHost(host), port).action === 'pending',
     listPending: () => [...pending.values()].map(({ id, host, port, mac, ts }) => ({ id, host, port, mac, ts })),
     async start() {
       server = http.createServer(onRequest);

@@ -26,6 +26,8 @@ export const DEFAULTS = {
   updates: true,
   // Let the agent search earlier conversations about the same project.
   history: true,
+  // Ask about folders and sites as soon as you name them in a message, not when the agent gets there.
+  ask_early: true,
   // MCP servers you installed (/mcp install), run on this Mac from ~/.ironharness/mcp/<name>:
   // { "<name>": { command | url, source, hash, mode: ask|tell|allow, sensitive, tools, off, env, secrets } }
   mcp: {},

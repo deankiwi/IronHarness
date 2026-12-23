@@ -104,6 +104,8 @@ const TOOL_ENV = {
   NPM_CONFIG_PREFIX: `${TOOLS_DIR}/npm`, NPM_CONFIG_CACHE: `${TOOLS_DIR}/cache/npm`,
   PYTHONUSERBASE: `${TOOLS_DIR}/py`, PIP_CACHE_DIR: `${TOOLS_DIR}/cache/pip`, PIP_BREAK_SYSTEM_PACKAGES: '1',
   UV_CACHE_DIR: `${TOOLS_DIR}/cache/uv`, UV_TOOL_DIR: `${TOOLS_DIR}/uv/tools`, UV_TOOL_BIN_DIR: `${TOOLS_DIR}/bin`,
+  // Not the project's own .venv: that one is the Mac's, and uv would replace it with a Linux one.
+  UV_PROJECT_ENVIRONMENT: `${TOOLS_DIR}/venv`, UV_PYTHON_INSTALL_DIR: `${TOOLS_DIR}/uv/python`,
   GOPATH: `${TOOLS_DIR}/go`, GOCACHE: `${TOOLS_DIR}/cache/go`, CARGO_HOME: `${TOOLS_DIR}/cargo`, XDG_CACHE_HOME: `${TOOLS_DIR}/cache`,
   // The image's own folders come first, so nothing installed later can pose as cat, sh or git.
   PATH: ['/usr/local/sbin', '/usr/local/bin', '/usr/sbin', '/usr/bin', '/sbin', '/bin',

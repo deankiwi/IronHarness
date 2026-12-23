@@ -154,6 +154,10 @@ act outside the sandbox.
 | uses a tool of an [MCP server](#mcp-servers) you installed | *Let the agent use gitlab: list_merge_requests?* with its arguments (unless you chose otherwise) |
 | goes for `~/.ssh`, Keychains, browser profiles, `~/.pi`… | refused, no question |
 
+Name a folder, file or URL in your message and you're asked as you press Enter, before the agent starts. So is
+`localhost:8000` if something is listening there on your Mac. More than three new ones at once (a pasted log) are
+left until the agent needs them. `"ask_early": false` in `policy.json` turns this off.
+
 "No" is highlighted first, so pressing Enter without reading gives nothing away.
 
 While a network question is open the agent waits: a command's result is held until you answer, even if the

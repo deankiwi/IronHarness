@@ -8,7 +8,7 @@ import path from 'node:path';
 import { createPolicy, DEFAULT_DENY } from './policy.js';
 import { toolsFor } from './home.js';
 import { SANDBOXED_TOOLS, piDir, switchedOff, modelSwapped } from './pi.js';
-import { create as createProxy, NET_MODES, MAC_MODES } from './proxy.js';
+import { create as createProxy, isMacName, NET_MODES, MAC_MODES } from './proxy.js';
 import { createSandbox, imageCreated } from './sandbox.js';
 import { serve } from './serve.js';
 import { conversations, lookUp } from './history.js';
@@ -19,6 +19,7 @@ import { createCorrector } from './correct.js';
 import { vocabulary, recentMessages } from './vocab.js';
 import { holdForAnswers, refusedHint, unseenHint } from './hold.js';
 import { checkShare, cleanPath, realPath, unseenPaths, within } from './paths.js';
+import { MANY, listening, mentionedPaths, mentionedSites } from './mentions.js';
 import { unsafeProjectFiles } from './guard.js';
 import { createDockerAccess, createKubeAccess, dockerFiles, kubeContexts, kubeFiles } from './cluster.js';
 import { createServers, installFlow, removeServer, secretFlow, changedSources, toContent, toolName, readOnly, showArgs, summaryOf, MODES as MCP_MODES, MODE_HELP as MCP_HELP } from './mcp.js';
@@ -56,6 +57,13 @@ Your tools (bash, read, write, edit) run inside a Linux container on the user's 
 - git hooks (also a core.hooksPath folder such as .husky) and .git/config are read-only (so e.g. "git remote add" and "git push -u" fail). Your commits already carry the user's git
   name and email; don't set an identity. There is no apt or sudo; install tools with npm install -g,
   pip install --user, uv tool install, go install or cargo install (they persist between sessions).
+- A Python .venv in the project was made on the Mac and can't run here. Leave it alone and make your own:
+  "uv sync" and "uv run" already use a separate one (/ih/tools/venv, which persists); otherwise
+  "uv venv /ih/tools/venv" and "VIRTUAL_ENV=/ih/tools/venv uv pip install …". If a private package can't be
+  installed, look for it in the Mac's .venv/lib/python*/site-packages: if it is plain Python (no .so files),
+  copy that package's folder into your venv's site-packages. So don't give up on running the code for this.
+- If the user runs the app on their computer, test it yourself: "ih-forward <port>", then curl
+  localhost:<port>. Don't hand them curl commands to run.
 - The user's Docker and Kubernetes are not visible by default. If the task needs them (find a database
   container and its port, read pod status or logs), call request_docker or request_kubernetes: once the user
   agrees, the docker and kubectl commands here work read-only for a limited time (kubectl with the user's
@@ -274,6 +282,43 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
     }
     if (!await askShare(target, want)) throw new Error(REFUSED(`The user has not given ${want === 'rw' ? 'write' : 'read'} access to ${target}.`));
     return full;
+  }
+
+  /** You named folders or sites in a message: ask about the ones the agent can't reach, before it starts. */
+  async function askEarly(text, cwd) {
+    if (!ui || !policy.get().ask_early) return;
+    const { found, missing } = mentionedPaths(text, { cwd });
+    const shares = new Set();
+    for (const p of found) {
+      try {
+        const { path: target } = checkShare(p, { ironHome: paths.home });
+        if (!sandbox.modeOf(target) && !refused.has(`ro:${target}`)) shares.add(target);
+      } catch { /* never shared, so nothing to ask */ }
+    }
+    if (shares.size <= MANY) for (const target of shares) await askShare(target, 'ro', "You mentioned it, and the agent can't see it yet.");
+    if (missing.length && missing.length <= MANY) ui?.ui.notify(`Not on this Mac: ${missing.map(tilde).join(', ')}. Check the path?`, 'warning');
+
+    const sites = [];
+    for (const s of mentionedSites(text)) {
+      if (!proxy.wouldAsk(s.host, s.port)) continue;
+      const mac = isMacName(s.host);
+      // Nothing there on the Mac: it may well be a server the agent is to run in the sandbox.
+      if (mac && !await listening(s.port)) continue;
+      const target = mac ? `mac:${s.port}` : s.host;
+      if (!sites.some(x => x.target === target)) sites.push({ ...s, mac, target });
+    }
+    if (sites.length <= MANY) for (const s of sites) await inTurn(async () => {
+      if (!ui || !proxy.wouldAsk(s.host, s.port)) return;
+      const NO = 'No', YES = 'Yes, this agent until you quit', ALWAYS = 'Yes, every agent from now on';
+      const { guarded } = proxy.state();
+      const note = guarded && !s.mac ? `This agent has read data from ${clean(guarded)}, which you marked sensitive: anything sent there could include it.` : 'You mentioned it in your message.';
+      const answer = await ask(`Let the agent connect to ${s.mac ? `port ${s.port} on your Mac` : clean(s.host)}?\n${note}`, guarded && !s.mac ? [NO, YES] : [NO, YES, ALWAYS]);
+      if (answer === NO) {
+        proxy.set(s.target, 'block');
+        ui?.ui.notify(`Blocked for this agent. To be asked again: /sandbox remove ${s.mac ? s.port : clean(s.host)}`, 'info');
+      } else if (answer) proxy.set(s.target, 'allow', { always: answer === ALWAYS });
+      footer();
+    });
   }
 
   // ---------- tool backends ----------
@@ -958,6 +1003,11 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       policy.log({ type: 'tool', tool: event.toolName, ...(command !== undefined ? { command: String(command).slice(0, 2000) } : {}), ...(file !== undefined ? { path: String(file) } : {}) });
       // Whatever else gets switched on (a flag, a plugin), only these run: the rest act on your Mac.
       if (!SANDBOXED_TOOLS.includes(event.toolName) && !mcpTools.has(event.toolName)) return { block: true, reason: REFUSED(`IronHarness only runs its sandboxed tools; ${event.toolName} is not one.`) };
+    });
+
+    // Never in the way of the message itself: whatever goes wrong here, it is still sent.
+    pi.on('input', async (event, ctx) => {
+      if (event.source === 'interactive') await askEarly(event.text, ctx?.cwd || project).catch(e => policy.log({ type: 'ask-early', error: e.message }));
     });
 
     // `!command` typed by you runs in the sandbox too, so what you see matches what the agent sees.
