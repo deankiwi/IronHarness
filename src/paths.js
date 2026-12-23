@@ -27,6 +27,30 @@ export function cleanPath(raw, { home = os.homedir(), cwd = process.cwd() } = {}
   return path.resolve(cwd, p);
 }
 
+/**
+ * The Mac paths a shell command names that the sandbox can't see. In there they look missing, or, for a
+ * folder above a shared one, almost empty: Docker creates bare parent folders for each mount.
+ * `mounts` are the shared paths. Returns { hidden, partial }.
+ */
+export function unseenPaths(command, { mounts, cwd, home = os.homedir(), failed = false }) {
+  const text = String(command).replace(/<<-?\s*(['"]?)(\w+)\1[^\n]*\n[\s\S]*?\n\s*\2(?=\s|$)/g, ' ');
+  const hidden = new Set(), partial = new Set();
+  // A path starts a word: quoted, bare (with "\ " for spaces), or after = : ( < >.
+  for (const m of text.matchAll(/(?<=^|[\s=:(<>;|&])(?:"((?:~\/|\.\.|\/)[^"\n]*)"|'((?:~\/|\.\.|\/)[^'\n]*)'|((?:~\/|\.\.|\/)(?:\\.|[^\s"'`;|&()<>\\])*))/g)) {
+    const raw = m[1] ?? m[2] ?? m[3].replace(/\\(.)/g, '$1');
+    // ~ and .. often mean something real inside the sandbox; only a failure makes them worth a word.
+    if (!raw.startsWith('/') && !failed) continue;
+    // Up to the first wildcard or variable, whole folders only.
+    const wild = raw.search(/[*?[{$]/);
+    const known = wild < 0 ? raw : raw.slice(0, raw.lastIndexOf('/', wild) + 1);
+    if (!known) continue;
+    const p = path.resolve(cwd, known.startsWith('~/') ? path.join(home, known.slice(2)) : known);
+    if (![home, '/Users', '/Volumes'].some(d => within(p, d)) || mounts.some(d => within(p, d))) continue;
+    (mounts.some(d => within(d, p)) ? partial : hidden).add(p);
+  }
+  return { hidden: [...hidden], partial: [...partial] };
+}
+
 /** Vet an existing host path for mounting. Returns { path, dir } or throws a readable Error. */
 export function checkShare(raw, { home = os.homedir(), cwd, ironHome } = {}) {
   const p = cleanPath(raw, { home, cwd });

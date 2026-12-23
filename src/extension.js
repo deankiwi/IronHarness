@@ -17,8 +17,8 @@ import { createVoice } from './voice.js';
 import { createDictation, replaceBefore } from './dictation.js';
 import { createCorrector } from './correct.js';
 import { vocabulary, recentMessages } from './vocab.js';
-import { holdForAnswers, refusedHint } from './hold.js';
-import { checkShare, realPath, within } from './paths.js';
+import { holdForAnswers, refusedHint, unseenHint } from './hold.js';
+import { checkShare, cleanPath, realPath, unseenPaths, within } from './paths.js';
 import { unsafeProjectFiles } from './guard.js';
 import { createDockerAccess, createKubeAccess, dockerFiles, kubeContexts, kubeFiles } from './cluster.js';
 import { createServers, installFlow, removeServer, secretFlow, changedSources, toContent, toolName, readOnly, showArgs, summaryOf, MODES as MCP_MODES, MODE_HELP as MCP_HELP } from './mcp.js';
@@ -39,8 +39,10 @@ Your tools (bash, read, write, edit) run inside a Linux container on the user's 
 
 - The project folder is mounted at its real path, so paths the user pastes work as-is.
 - Sharing something new restarts the container: background processes stop and /tmp is emptied.
-- Nothing else on the Mac is visible. To see another file or folder, call read on it (the user is asked)
-  or request_access before using it from bash.
+- Nothing else on the Mac is visible, and bash can't tell "not shared" from "doesn't exist": both say "No such
+  file or directory", and folders above the project look almost empty. So when the user names a path outside
+  the project, don't look for it with ls, cat or find. Call read on the file, or request_access on the folder
+  before using bash on it. Those check the Mac itself and ask the user for you; don't ask in chat first.
 - Network access goes through a proxy the user controls; the current setting is given below. When they are
   asked about a connection, your command's result is held until they answer, and an [IronHarness] line says
   what they decided.
@@ -234,6 +236,19 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
     });
   }
 
+  /** What to tell the agent about a path that isn't on the Mac at all, so there was nothing to ask you. */
+  function notOnMac(p) {
+    let near = path.dirname(p);
+    while (near !== path.dirname(near) && !fs.existsSync(near)) near = path.dirname(near);
+    let next = 'Ask the user for the right path.';
+    try {
+      near = checkShare(near, { ironHome: paths.home }).path;
+      next = `The nearest folder that does exist is ${near}. ` + (sandbox.modeOf(near) ? 'It is shared, so look there for a similar name.'
+        : 'The name may be slightly different: call request_access on that folder to look inside, or ask the user for the right path.');
+    } catch { /* not a place that can be shared, so not one to point at */ }
+    return `${p} does not exist on the user's Mac (checked there, not just in this sandbox), so this is not about access and they were not asked. ${next}`;
+  }
+
   /**
    * Called before a file tool touches `p`. Returns the path to use inside the sandbox, asking you
    * first if it is somewhere on your Mac that isn't shared yet.
@@ -249,7 +264,8 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
     if (have === 'rw' || (have && want === 'ro')) return full;
     if (!have && SANDBOX_OWN.test(p)) return p;
     // A file that doesn't exist yet needs its folder; nothing on the Mac there means the sandbox's own.
-    if (head === '/' || (tail && want === 'ro')) return full;
+    if (head === '/') return full;
+    if (tail && want === 'ro') throw new Error(`ENOENT: ${notOnMac(full)}`);
     let target;
     try { target = checkShare(real, { ironHome: paths.home }).path; }
     catch (e) {
@@ -296,8 +312,11 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       let tail = '';
       const seen = d => { tail = (tail + d.toString()).slice(-20_000); onData?.(d); };
       const result = await holdForAnswers(proxy, () => sandbox.shell(command, cwd, { onData: seen, signal, timeout }), { signal, onData });
-      const hint = !signal?.aborted && refusedHint(tail, [...proxy.openPorts(), ...proxy.servicePorts()]);
-      if (hint) onData?.(Buffer.from(`\n[IronHarness] ${hint}\n`));
+      const hints = signal?.aborted ? [] : [
+        refusedHint(tail, [...proxy.openPorts(), ...proxy.servicePorts()]),
+        unseenHint(unseenPaths(command, { mounts: [...sandbox.mounts.keys()], cwd, failed: /No such file or directory|ENOENT/.test(tail) })),
+      ].filter(Boolean);
+      if (hints.length) onData?.(Buffer.from(`\n[IronHarness] ${hints.join('\n[IronHarness] ')}\n`));
       return result;
     },
   };
@@ -868,7 +887,7 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
     pi.registerTool({
       name: 'request_access',
       label: 'Request access',
-      description: 'Ask the user to make a file or folder on their Mac (outside the project) available in the sandbox, at the same path. Use before running bash commands on it.',
+      description: 'Ask the user to make a file or folder on their Mac (outside the project) available in the sandbox, at the same path. Use before running bash commands on it, and whenever a path the user gave looks missing: it checks the Mac itself.',
       parameters: { type: 'object', required: ['path'], properties: {
         path: { type: 'string', description: 'Absolute path, or ~/...' },
         write: { type: 'boolean', description: 'true only if you need to change it' },
@@ -876,6 +895,8 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       } },
       async execute(_id, params, _signal, _onUpdate, ctx) {
         await start();
+        const wantedPath = cleanPath(params.path, { cwd: ctx.cwd });
+        if (wantedPath && !fs.existsSync(wantedPath)) throw new Error(notOnMac(wantedPath));
         const { path: target } = checkShare(params.path, { cwd: ctx.cwd, ironHome: paths.home });
         const want = params.write ? 'rw' : 'ro';
         const ok = await askShare(target, want, params.reason ? `Agent says: "${clean(params.reason).slice(0, 200)}"` : '');

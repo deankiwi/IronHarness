@@ -30,6 +30,17 @@ export function refusedHint(output, forwarded = []) {
   return missing.map(p => `Nothing is listening on localhost:${p} inside this sandbox. If that service runs on the user's computer (a port a Docker container publishes, say), run "ih-forward ${p}" once and try again.`).join('\n[IronHarness] ');
 }
 
+/** A hint for when a command named places on the Mac that aren't shared (see unseenPaths). Null if none. */
+export function unseenHint({ hidden, partial }) {
+  const lines = [];
+  if (hidden.length) lines.push(`Not shared with this sandbox: ${hidden.slice(0, 3).join(', ')}${hidden.length > 3 ? ` and ${hidden.length - 3} more` : ''}. ` +
+    'It looks missing here even if it exists on the user\'s Mac, so do not conclude that it is missing. Call the read tool on the file, or request_access on the folder, now: ' +
+    'that checks the Mac itself and asks the user. Do not ask them in chat first.');
+  if (partial.length) lines.push(`${partial.slice(0, 3).join(', ')} shows only the parts shared with this sandbox. The user's Mac may have more there, ` +
+    'so ls and find cannot tell you that something does not exist. For a path you know, call read or request_access on it.');
+  return lines.length ? lines.join('\n[IronHarness] ') : null;
+}
+
 /**
  * Run one command; don't return until every network question open by the end of it is answered.
  * `proxy` emits 'pending' and 'resolved' and has listPending().

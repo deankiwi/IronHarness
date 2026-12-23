@@ -66,3 +66,22 @@ test('connection refused on a localhost port that is not forwarded gets an ih-fo
   assert.equal(refusedHint('all good'), null);
   assert.equal(refusedHint('connect ECONNREFUSED 10.0.0.5:5432'), null, 'not localhost');
 });
+
+test('paths on the Mac that are not shared are noticed in a command', async () => {
+  const { unseenPaths } = await import('../src/paths.js');
+  const { unseenHint } = await import('../src/hold.js');
+  const cwd = '/Users/sam/work/mocks', home = '/Users/sam';
+  const look = (command, failed) => unseenPaths(command, { mounts: [cwd, '/Users/sam/notes'], cwd, home, failed });
+  const none = { hidden: [], partial: [] };
+  assert.deepEqual(look("cat '/Users/sam/work/api/my spec.yaml'").hidden, ['/Users/sam/work/api/my spec.yaml']);
+  assert.deepEqual(look('cat /Users/sam/work/my\\ spec.yaml 2>/dev/null; ls "/Users/sam/x"').hidden, ['/Users/sam/work/my spec.yaml', '/Users/sam/x']);
+  assert.deepEqual(look('find /Users/sam/work -name "*.yaml"'), { hidden: [], partial: ['/Users/sam/work'] });
+  assert.deepEqual(look('ls /Users/sam/other/*.md').hidden, ['/Users/sam/other']);
+  assert.deepEqual(look('ls ../api ~/docs', true).hidden, ['/Users/sam/work/api', '/Users/sam/docs']);
+  assert.deepEqual(look('ls ../api ~/docs'), none, 'fine inside the sandbox unless something failed');
+  assert.deepEqual(look(`cat ${cwd}/a /Users/sam/notes/b /tmp/x /etc/hosts; curl https://x.dev/Users/sam/y /api/v1`), none);
+  assert.deepEqual(look('cat > a.md <<EOF\nsee /Users/sam/secret\nEOF\nls'), none, 'text being written is not a path in use');
+  assert.equal(unseenHint(none), null);
+  assert.match(unseenHint(look('cat /Users/sam/z')), /do not conclude that it is missing[\s\S]*request_access/);
+  assert.match(unseenHint(look('ls /Users/sam/work')), /only the parts shared/);
+});

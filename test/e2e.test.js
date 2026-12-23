@@ -101,6 +101,19 @@ test('ih end to end', { skip, timeout: 600_000 }, async t => {
     assert.match(await ih(tool('write', { path: outside, content: 'overwritten' })), /deliberate boundary/);
     assert.equal(fs.readFileSync(outside, 'utf8'), 'outside-content\n');
   });
+  await t.test('a path that is not shared never just looks missing', async () => {
+    const out = await bash(`cat '${outside}'`);
+    assert.match(out, /No such file[\s\S]*Not shared with this sandbox[\s\S]*request_access/);
+    assert.match(await bash(`ls '${root}'`), /shows only the parts shared/);
+    assert.doesNotMatch(await bash(`ls '${project}/nope'`), /IronHarness\]/);
+    const near = path.join(root, 'elsewhere'), gone = path.join(near, 'no/such.yaml');
+    fs.mkdirSync(near);
+    for (const [name, args] of [['read', { path: gone }], ['request_access', { path: gone }]]) {
+      const said = await ih(tool(name, args));
+      assert.match(said, /does not exist on the user's Mac/);
+      assert.ok(said.includes(`nearest folder that does exist is ${near}`));
+    }
+  });
   await t.test('no network without your approval, directly or through the proxy', async () => {
     assert.match(await bash('curl -sS https://example.com 2>&1; echo; curl -sS -m 5 --noproxy "*" https://1.1.1.1 2>&1'), /403[\s\S]*(Failed to connect|Couldn't connect|timed out)/);
   });
