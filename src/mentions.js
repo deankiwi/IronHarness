@@ -6,9 +6,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { cleanPath, within } from './paths.js';
 
-// More than this many new ones is a pasted log or article, not things you're pointing the agent at.
-export const MANY = 3;
-
 const trimEnd = s => s.replace(/[.,:;!?)\]}>'"*_…]+$/, '');
 
 /**

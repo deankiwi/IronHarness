@@ -19,7 +19,7 @@ import { createCorrector } from './correct.js';
 import { vocabulary, recentMessages } from './vocab.js';
 import { holdForAnswers, refusedHint, unseenHint } from './hold.js';
 import { checkShare, cleanPath, realPath, unseenPaths, within } from './paths.js';
-import { MANY, listening, mentionedPaths, mentionedSites } from './mentions.js';
+import { listening, mentionedPaths, mentionedSites } from './mentions.js';
 import { unsafeProjectFiles } from './guard.js';
 import { createDockerAccess, createKubeAccess, dockerFiles, kubeContexts, kubeFiles } from './cluster.js';
 import { createServers, installFlow, removeServer, secretFlow, changedSources, toContent, toolName, readOnly, showArgs, summaryOf, MODES as MCP_MODES, MODE_HELP as MCP_HELP } from './mcp.js';
@@ -124,6 +124,7 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
   let ui = null;           // the current session's ctx, when there is a terminal to ask in
   let ready = null;
   let queue = Promise.resolve();
+  const skipped = new Set(); // named in a message and passed over with "No to all": only the agent needing it asks again
   const refused = new Set(); // paths you said no to, so you aren't asked again and again
   const served = new Map();  // port on your Mac -> what /sandbox serve opened there
   let askedAt = 0;
@@ -217,8 +218,8 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
     return true;
   }
 
-  /** Ask to mount `target` (an existing, vetted host path). Returns true once it is available. */
-  function askShare(target, want, note) {
+  /** Ask to mount `target` (an existing, vetted host path). Returns true once it is available, or `noToAll` if you picked that extra answer. */
+  function askShare(target, want, note, noToAll) {
     return inTurn(async () => {
       const have = sandbox.modeOf(target);
       if (have === 'rw' || (have && want === 'ro')) return true;
@@ -230,7 +231,8 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       const NO = 'No';
       // "No" comes first: an Enter pressed without reading gives nothing away.
       const answer = await ask(`Let the agent ${verb} ${tilde(target)}?${note ? `\n${note}` : ''}`,
-        want === 'rw' ? [NO, YES, ALWAYS] : [NO, YES, ALWAYS, RW]);
+        [NO, YES, ALWAYS, ...(want === 'rw' ? [] : [RW]), ...(noToAll ? [noToAll] : [])]);
+      if (noToAll && answer === noToAll) return noToAll;
       if (!answer || answer === NO) {
         if (answer === NO) {
           refused.add(`${want}:${target}`);
@@ -288,35 +290,50 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
   async function askEarly(text, cwd) {
     if (!ui || !policy.get().ask_early) return;
     const { found, missing } = mentionedPaths(text, { cwd });
-    const shares = new Set();
-    for (const p of found) {
-      try {
-        const { path: target } = checkShare(p, { ironHome: paths.home });
-        if (!sandbox.modeOf(target) && !refused.has(`ro:${target}`)) shares.add(target);
-      } catch { /* never shared, so nothing to ask */ }
-    }
-    if (shares.size <= MANY) for (const target of shares) await askShare(target, 'ro', "You mentioned it, and the agent can't see it yet.");
-    if (missing.length && missing.length <= MANY) ui?.ui.notify(`Not on this Mac: ${missing.map(tilde).join(', ')}. Check the path?`, 'warning');
+    if (missing.length) ui.ui.notify(`Not on this Mac: ${missing.slice(0, 3).map(tilde).join(', ')}${missing.length > 3 ? ` and ${missing.length - 3} more` : ''}. Check the path?`, 'warning');
 
-    const sites = [];
-    for (const s of mentionedSites(text)) {
-      if (!proxy.wouldAsk(s.host, s.port)) continue;
-      const mac = isMacName(s.host);
-      // Nothing there on the Mac: it may well be a server the agent is to run in the sandbox.
-      if (mac && !await listening(s.port)) continue;
-      const target = mac ? `mac:${s.port}` : s.host;
-      if (!sites.some(x => x.target === target)) sites.push({ ...s, mac, target });
+    const wanted = new Map(); // what -> how to ask about it, given a "No to all" answer to offer
+    for (const p of found) {
+      let target;
+      try { target = checkShare(p, { ironHome: paths.home }).path; } catch { continue; } // never shared, so nothing to ask
+      if (sandbox.modeOf(target) || refused.has(`ro:${target}`)) continue;
+      wanted.set(target, noToAll => askShare(target, 'ro', "You mentioned it, and the agent can't see it yet.", noToAll));
     }
-    if (sites.length <= MANY) for (const s of sites) await inTurn(async () => {
-      if (!ui || !proxy.wouldAsk(s.host, s.port)) return;
+    for (const { host, port } of mentionedSites(text)) {
+      if (!proxy.wouldAsk(host, port)) continue;
+      const mac = isMacName(host);
+      // Nothing there on the Mac: it may well be a server the agent is to run in the sandbox.
+      if (mac && !await listening(port)) continue;
+      wanted.set(mac ? `mac:${port}` : host, noToAll => askSite({ host, port, mac }, noToAll));
+    }
+    const todo = [...wanted].filter(([what]) => !skipped.has(what));
+    for (const [i, [, question]] of todo.entries()) {
+      const left = todo.length - i;
+      const noToAll = left > 1 ? `No to all ${left} (you're asked again if the agent needs one)` : null;
+      const answer = await question(noToAll);
+      if (noToAll && answer === noToAll) {
+        for (const [what] of todo.slice(i)) skipped.add(what);
+        return;
+      }
+    }
+  }
+
+  /** Ask about a site, or a port on your Mac, that you named. Returns `noToAll` if you picked that. */
+  function askSite({ host, port, mac }, noToAll) {
+    return inTurn(async () => {
+      if (!ui || !proxy.wouldAsk(host, port)) return;
+      const target = mac ? `mac:${port}` : host;
       const NO = 'No', YES = 'Yes, this agent until you quit', ALWAYS = 'Yes, every agent from now on';
       const { guarded } = proxy.state();
-      const note = guarded && !s.mac ? `This agent has read data from ${clean(guarded)}, which you marked sensitive: anything sent there could include it.` : 'You mentioned it in your message.';
-      const answer = await ask(`Let the agent connect to ${s.mac ? `port ${s.port} on your Mac` : clean(s.host)}?\n${note}`, guarded && !s.mac ? [NO, YES] : [NO, YES, ALWAYS]);
+      const careful = guarded && !mac;
+      const note = careful ? `This agent has read data from ${clean(guarded)}, which you marked sensitive: anything sent there could include it.` : 'You mentioned it in your message.';
+      const answer = await ask(`Let the agent connect to ${mac ? `port ${port} on your Mac` : clean(host)}?\n${note}`,
+        [NO, YES, ...(careful ? [] : [ALWAYS]), ...(noToAll ? [noToAll] : [])]);
+      if (noToAll && answer === noToAll) return noToAll;
       if (answer === NO) {
-        proxy.set(s.target, 'block');
-        ui?.ui.notify(`Blocked for this agent. To be asked again: /sandbox remove ${s.mac ? s.port : clean(s.host)}`, 'info');
-      } else if (answer) proxy.set(s.target, 'allow', { always: answer === ALWAYS });
+        proxy.set(target, 'block');
+        ui?.ui.notify(`Blocked for this agent. To be asked again: /sandbox remove ${mac ? port : clean(host)}`, 'info');
+      } else if (answer) proxy.set(target, 'allow', { always: answer === ALWAYS });
       footer();
     });
   }
