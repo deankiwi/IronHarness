@@ -42,6 +42,9 @@ export function checkVersion(version) {
   return {};
 }
 
+/** The pi release line to move to when yours is older than what IronHarness was tested with, e.g. "1.10", or null. */
+export const piToInstall = version => older(version.split('.').map(Number), NEWEST_TESTED) ? NEWEST_TESTED.join('.') : null;
+
 /** Why Node can't run this, or null. */
 export function nodeProblem(version = process.versions.node) {
   const [major, minor] = version.split('.').map(Number);

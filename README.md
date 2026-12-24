@@ -100,13 +100,21 @@ packages in your settings) when it starts. To stop that, set `PI_OFFLINE=1` in y
 
 ## Updates
 
-`ih` says at startup when there is a newer pi, when tools the agent installed in this project are out of date, or
-when the sandbox image is more than 30 days old. `ih updates` shows the details for every project and how to update.
-Nothing is installed for you. To check, package names are sent to registry.npmjs.org and pypi.org, at most once a
-day; set `"updates": false` in `policy.json` (or `PI_OFFLINE=1`) to stop that. Go and Rust tools aren't checked.
+```sh
+ih update
+```
 
-**To update IronHarness itself:** `git pull` in the folder you cloned (`~/ironharness`), then start a new `ih`
-session; sessions already open keep the old code. There is no `ih update` or `ih upgrade` yet.
+moves IronHarness to the newest release and says what changed. If the new version needs it, it also updates pi (when
+installed with npm), rebuilds the sandbox image and refreshes Tab completion, then runs `ih doctor`. It stops without
+touching anything if you have changed files in the folder you cloned. Sessions already open keep the old version.
+
+`ih` says at startup when there is a newer IronHarness or pi, when tools the agent installed in this project are out of
+date, or when the sandbox image is more than 30 days old. `ih updates` shows the details for every project and how to
+update; it installs nothing. To check, `ih` asks GitHub for IronHarness's releases and sends package names to
+registry.npmjs.org and pypi.org, at most once a day; set `"updates": false` in `policy.json` (or `PI_OFFLINE=1`) to
+stop that. Go and Rust tools aren't checked.
+
+If you have 0.4.0 or older, `ih update` isn't there yet: run `git pull` in the folder you cloned (`~/ironharness`) once.
 
 ## Use it
 

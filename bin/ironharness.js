@@ -12,8 +12,9 @@ import { checkShare, within } from '../src/paths.js';
 import { NET_MODES } from '../src/proxy.js';
 import { unsafeProjectFiles } from '../src/guard.js';
 import * as box from '../src/sandbox.js';
-import { findPi, piVersion, checkVersion, nodeProblem, unsafeFlag, chosenExtensions, SANDBOXED_TOOLS } from '../src/pi.js';
+import { findPi, piVersion, checkVersion, piToInstall, nodeProblem, unsafeFlag, chosenExtensions, SANDBOXED_TOOLS } from '../src/pi.js';
 import { createPolicy } from '../src/policy.js';
+import { ROOT, ownVersion, updateSelf } from '../src/selfupdate.js';
 
 const HELP = `ih — pi, with its tools in a sandbox you control.
 
@@ -40,7 +41,8 @@ MCP servers (they run on this Mac; the agent gets their tools, and asks first if
 
   ih auth login      sign in (pi's own sign-in)
   ih doctor          check Node, pi, Docker, settings and voice
-  ih updates         is there a newer pi, or newer tools than the agent has?
+  ih update          get the newest IronHarness, and what it needs
+  ih updates         only look: newer IronHarness, pi, or tools the agent installed?
   ih build           rebuild the sandbox image (--pull for fresh packages)
   ih voice-setup     download the local speech model for dictation
   ih completion      tab completion for your shell: ih completion install
@@ -148,7 +150,7 @@ async function run(args) {
     return piSdk.main(args);
   }
   // Anything else after our flags would be sent to the model as a question.
-  if (['install', 'uninstall', 'update', 'list', 'config'].includes(args[0]) && !isFolder(args[0])) die(`that is a pi command: run \`pi ${args.join(' ')}\` instead. (Plugins are off inside ih; see "Plugins" in the README.)`);
+  if (['install', 'uninstall', 'list', 'config'].includes(args[0]) && !isFolder(args[0])) die(`that is a pi command: run \`pi ${args.join(' ')}\` instead. (Plugins are off inside ih; see "Plugins" in the README.)`);
   const network = networkFlags(args);
   const unsafeArg = unsafeFlag(args);
   if (unsafeArg) die(unsafeArg);
@@ -272,7 +274,7 @@ async function shellSpec() {
       secret: word('store a token in the Keychain', servers({ '*': word('environment variable') })),
     }),
     auth: word('sign in (pi)', { login: word('sign in to a provider') }),
-    doctor: word('check Node, pi, Docker, settings'), updates: word('newer pi or tools?'),
+    doctor: word('check Node, pi, Docker, settings'), update: word('get the newest IronHarness'), updates: word('only look: newer IronHarness, pi or tools?'),
     build: word('rebuild the sandbox image', { '--pull': word('with fresh packages') }), 'voice-setup': word('download the speech model'),
     completion: word('tab completion for your shell', { install: word('add it to your shell (zsh or bash)'), zsh: word('print the zsh script'), bash: word('print the bash script') }),
     help: word('show help'),
@@ -389,6 +391,45 @@ const commands = {
     if (correct) console.log(`  dictation correction is on: your words go to ${correct.url || `pi provider ${correct.provider}`} (${correct.model})`);
     process.exitCode = bad ? 1 : 0;
   },
+  async update(args) {
+    if (args.length) die('usage: ih update  (it updates IronHarness; for pi\'s own packages run `pi update`)');
+    console.log('Looking for a newer IronHarness…');
+    const { from, to, changes } = await updateSelf();
+    if (to) {
+      console.log(`Updated IronHarness ${from} -> ${to}`);
+      for (const c of changes.slice(0, 15)) console.log(`  - ${c}`);
+      if (changes.length > 15) console.log(`  …and ${changes.length - 15} more`);
+    } else console.log(`IronHarness ${from} is the newest release.`);
+    // The rest is the new version's business, so its code does it, not what this process loaded.
+    const r = spawnSync(process.execPath, [path.join(ROOT, 'bin/ironharness.js'), '__finish-update'], { stdio: 'inherit' });
+    if (to) console.log('\nSessions already open keep the old version until you quit them.');
+    process.exitCode = r.status ?? 1;
+  },
+  /** After the code is up to date: pi, the sandbox image and tab completion. Does only what is needed. */
+  async '__finish-update'() {
+    const root = findPi();
+    const want = root && piToInstall(piVersion(root));
+    if (want) {
+      const spec = `@earendil-works/pi-coding-agent@${want}`;
+      let global = null;
+      try { global = fs.realpathSync(execFileSync('npm', ['root', '-g'], { stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim()); } catch { /* no npm */ }
+      if (global && within(fs.realpathSync(root), global)) {
+        console.log(`\nUpdating pi ${piVersion(root)} -> ${want}, the version this was tested with…`);
+        if (spawnSync('npm', ['install', '-g', spec], { stdio: 'inherit' }).status !== 0) console.log(`That didn't work. Try it yourself: npm install -g ${spec}`);
+      } else console.log(`\npi ${piVersion(root)} is older than IronHarness was tested with (${want}). It wasn't installed with npm, so update it the way you installed it.`);
+    }
+    if ((await box.available()).ok && !await box.imageReady()) {
+      console.log('\nBuilding the sandbox image (about a minute)…');
+      try { await box.buildImage(); } catch (e) { console.log(`${e.message}. Try again with: ih build`); }
+    }
+    const { ZSH, BASH } = await import('../src/complete.js');
+    for (const [shell, script] of [['zsh', ZSH], ['bash', BASH]]) {
+      const file = path.join(homePaths().home, `completion.${shell}`);
+      if (fs.existsSync(file)) fs.writeFileSync(file, script);
+    }
+    console.log('');
+    await commands.doctor();
+  },
   async updates() {
     const { createLatest, findUpdates, PI_PACKAGE } = await import('../src/updates.js');
     const paths = homePaths();
@@ -397,12 +438,13 @@ const commands = {
     const base = path.join(paths.tools, 'projects');
     // Folders are named <project>-<hash>.
     const projects = Object.fromEntries((fs.existsSync(base) ? fs.readdirSync(base) : []).map(n => [n.replace(/-[0-9a-f]{10}$/, ''), path.join(base, n)]));
-    console.log('Asking npm and PyPI…');
+    console.log('Asking GitHub, npm and PyPI…');
     const found = await findUpdates({
       latest: createLatest({ cacheFile: path.join(paths.home, 'updates.json'), fresh: true }),
-      piVersion: have, projects, imageCreated: await box.imageCreated(),
+      ownVersion: ownVersion(), piVersion: have, projects, imageCreated: await box.imageCreated(),
     });
     if (found.failed) console.log('Could not reach every registry, so this may be incomplete.');
+    console.log(found.self ? `IronHarness ${found.self.latest} is out (you have ${found.self.have}). Update with: ih update` : `IronHarness ${ownVersion()}: ${found.failed ? 'not checked' : 'up to date'}`);
     if (found.pi) {
       const { warning } = checkVersion(found.pi.latest);
       console.log(`pi ${found.pi.latest} is out (you have ${found.pi.have}). Update with: npm install -g ${PI_PACKAGE}`);

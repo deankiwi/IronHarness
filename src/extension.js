@@ -13,6 +13,7 @@ import { createSandbox, imageCreated } from './sandbox.js';
 import { serve } from './serve.js';
 import { conversations, lookUp } from './history.js';
 import { createLatest, findUpdates, summary } from './updates.js';
+import { ownVersion } from './selfupdate.js';
 import { createVoice } from './voice.js';
 import { createDictation, replaceBefore } from './dictation.js';
 import { createCorrector } from './correct.js';
@@ -916,12 +917,12 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
 
   // ---------- updates ----------
 
-  // At most once a day it asks npm and PyPI; otherwise it answers from what it remembers.
+  // At most once a day it asks npm, PyPI and GitHub; otherwise it answers from what it remembers.
   async function tellUpdates() {
     if (!policy.get().updates || process.env.PI_OFFLINE) return;
     const line = summary(await findUpdates({
       latest: createLatest({ cacheFile: path.join(paths.home, 'updates.json') }),
-      piVersion: piSdk.VERSION, projects: { here: toolsFor(paths, project) }, imageCreated: await imageCreated(),
+      ownVersion: ownVersion(), piVersion: piSdk.VERSION, projects: { here: toolsFor(paths, project) }, imageCreated: await imageCreated(),
     }));
     if (line) ui?.ui.notify(line, 'info');
   }

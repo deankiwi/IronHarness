@@ -1,5 +1,6 @@
-// What has a newer version: pi, the sandbox image, and the tools agents installed for themselves.
-// It only tells you; nothing is installed. Asking sends package names to npm and PyPI.
+// What has a newer version: IronHarness, pi, the sandbox image, and the tools agents installed for themselves.
+// It only tells you; nothing is installed. Asking sends package names to npm and PyPI, and asks GitHub for
+// IronHarness's release tags.
 import fs from 'node:fs';
 import path from 'node:path';
 import { within } from './paths.js';
@@ -56,6 +57,7 @@ export function installedTools(toolsDir) {
 }
 
 async function fetchLatest(kind, name) {
+  if (kind === 'release') return (await import('./selfupdate.js')).latestRelease({ timeout: 5000 });
   const url = kind === 'npm' ? `https://registry.npmjs.org/${name.replace('/', '%2F')}/latest` : `https://pypi.org/pypi/${encodeURIComponent(name)}/json`;
   const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
   if (!res.ok) return null;
@@ -83,11 +85,12 @@ export function createLatest({ cacheFile, fresh = false, get = fetchLatest, now 
 }
 
 /**
- * { pi: {have, latest} | null, tools: [{ project, kind, name, have, latest }], imageDays: number | null, failed }
+ * { self, pi: {have, latest} | null, tools: [{ project, kind, name, have, latest }], imageDays: number | null, failed }
  * `projects` maps a label to its tools folder.
  */
-export async function findUpdates({ latest, piVersion, projects, imageCreated, now = Date.now }) {
+export async function findUpdates({ latest, ownVersion = null, piVersion, projects, imageCreated, now = Date.now }) {
   const piLatest = piVersion ? await latest.of('npm', PI_PACKAGE) : null;
+  const own = ownVersion ? await latest.of('release', 'ironharness') : null;
   const tools = [];
   for (const [project, dir] of Object.entries(projects)) {
     const checked = await Promise.all(installedTools(dir).map(async t => ({ project, kind: t.kind, name: t.name, have: t.version, latest: await latest.of(t.kind, t.name) })));
@@ -95,14 +98,17 @@ export async function findUpdates({ latest, piVersion, projects, imageCreated, n
   }
   latest.save();
   const age = imageCreated ? Math.floor((now() - Date.parse(imageCreated)) / DAY) : NaN;
-  return { pi: newer(piLatest, piVersion) ? { have: piVersion, latest: piLatest } : null, tools, imageDays: age > IMAGE_OLD_DAYS ? age : null, failed: latest.failed };
+  return { self: newer(own, ownVersion) ? { have: ownVersion, latest: own } : null, pi: newer(piLatest, piVersion) ? { have: piVersion, latest: piLatest } : null, tools, imageDays: age > IMAGE_OLD_DAYS ? age : null, failed: latest.failed };
 }
 
-/** One line for startup, or null when there is nothing to say. */
-export function summary({ pi, tools, imageDays }) {
+/** A line or two for startup, or null when there is nothing to say. */
+export function summary({ self, pi, tools, imageDays }) {
   const parts = [];
   if (pi) parts.push(`pi ${pi.latest} (you have ${pi.have})`);
   if (tools.length) parts.push(`${tools.length} tool${tools.length > 1 ? 's' : ''} the agent installed here`);
   if (imageDays) parts.push(`the sandbox image is ${imageDays} days old`);
-  return parts.length ? `Updates available: ${parts.join(', ')}. Run \`ih updates\` for how.` : null;
+  return [
+    self && `IronHarness ${self.latest} is out (you have ${self.have}). Quit and run \`ih update\`.`,
+    parts.length && `Updates available: ${parts.join(', ')}. Run \`ih updates\` for how.`,
+  ].filter(Boolean).join('\n') || null;
 }
