@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { realPath } from './paths.js';
 
 const EVERY_MS = 250;
 
@@ -49,16 +50,21 @@ const read = file => {
   catch { return null; }                                                             // null: nothing there
 };
 
+// Where the file's folder really is, or null if it doesn't exist.
+const folderOf = file => { try { return realPath(path.dirname(file)); } catch { return null; } };
+
 /**
  * `keepDir` receives a copy of anything that is undone. `onRestore(file, copy)` is told about it.
  */
 export function createWatch({ keepDir, onRestore = () => {} } = {}) {
-  const files = new Map(); // path -> { text: string | null, config }
+  const files = new Map(); // path -> { text: string | null, config, at }
   let timer = null;
 
   function check() {
     const restored = [];
     for (const [file, f] of files) {
+      // A folder on the way was swapped for a link: this is now some other file, not ours to change.
+      if (f.at && folderOf(file) !== f.at) continue;
       const now = read(file);
       if (now === f.text) continue;
       if (f.config && typeof now === 'string' && harmlessChange(f.text, now)) { f.text = now; continue; }
@@ -88,7 +94,7 @@ export function createWatch({ keepDir, onRestore = () => {} } = {}) {
       for (const { file, config = false } of list) {
         if (files.has(file)) continue;
         const text = read(file);
-        if (text !== false) files.set(file, { text, config });
+        if (text !== false) files.set(file, { text, config, at: folderOf(file) });
       }
       if (!timer && files.size) { timer = setInterval(check, EVERY_MS); timer.unref(); }
     },

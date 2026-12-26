@@ -201,3 +201,17 @@ test('a look-alike instructions file is judged as the Mac would open it', t => {
   fs.symlinkSync('/etc/hosts', path.join(dir, 'AGENTſ.md'));
   if (fs.existsSync(path.join(dir, 'AGENTS.md'))) assert.match(unsafeProjectFiles(dir), /outside the project/);
 });
+
+test('undoing a change never reaches through a folder swapped for a link', t => {
+  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const inside = path.join(dir, 'packages'), outside = path.join(dir, 'outside');
+  for (const d of [inside, outside]) fs.mkdirSync(d);
+  fs.writeFileSync(path.join(inside, 'config'), 'ours');
+  for (const f of ['config', 'config.worktree']) fs.writeFileSync(path.join(outside, f), 'not ours');
+  const watch = createWatch();
+  watch.add([{ file: path.join(inside, 'config') }, { file: path.join(inside, 'config.worktree') }]);
+  fs.renameSync(inside, path.join(dir, 'old'));
+  fs.symlinkSync(outside, inside);
+  watch.stop();
+  for (const f of ['config', 'config.worktree']) assert.equal(fs.readFileSync(path.join(outside, f), 'utf8'), 'not ours', f);
+});
