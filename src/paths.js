@@ -6,7 +6,10 @@ import path from 'node:path';
 // Never shared, even if asked. (Matched against the real path.)
 const SECRET_HOME_DIRS = ['.ssh', '.gnupg', '.aws', '.azure', '.kube', '.docker', '.password-store', '.config/gcloud', '.config/gh',
   '.claude', '.pi', '.ironharness', '.local/share/keyrings', 'Library/Keychains', 'Library/Cookies', 'Library/Application Support/Google/Chrome',
-  'Library/Application Support/Firefox', 'Library/Safari', 'Library/Messages', 'Library/Mail'];
+  'Library/Application Support/Firefox', 'Library/Safari', 'Library/Messages', 'Library/Mail',
+  'Library/Application Support/Arc', 'Library/Application Support/BraveSoftware', 'Library/Application Support/Microsoft Edge',
+  // Files of logins, and other tools' sign-ins.
+  '.netrc', '.git-credentials', '.config/git/credentials', '.vault-token', '.config/op', '.codex'];
 const SYSTEM_DIRS = ['/System', '/usr', '/bin', '/sbin', '/etc', '/private/etc', '/dev', '/proc', '/sys', '/Library', '/Applications'];
 // Folders that belong to the sandbox image; mounting a host folder over them would break it.
 const IMAGE_DIRS = /^\/(bin|boot|dev|etc|home|ih|lib\w*|mnt|opt|proc|root|run|sbin|sys|tmp|usr|var)?(\/|$)/;

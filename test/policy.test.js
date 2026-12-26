@@ -39,9 +39,10 @@ test('secrets, the home folder and system folders can never be shared', t => {
   const home = tmp(); t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   for (const d of ['.ssh', '.pi', 'proj']) fs.mkdirSync(path.join(home, d));
   fs.writeFileSync(path.join(home, '.ssh/id_rsa'), 'k');
+  fs.writeFileSync(path.join(home, '.netrc'), 'k');
   fs.symlinkSync(path.join(home, '.ssh'), path.join(home, 'proj/sneaky'));
   assert.equal(checkShare(path.join(home, 'proj'), { home }).dir, true);
-  for (const bad of ['', '.ssh', '.ssh/id_rsa', '.pi', 'proj/sneaky']) assert.throws(() => checkShare(path.join(home, bad), { home }), undefined, bad);
+  for (const bad of ['', '.ssh', '.ssh/id_rsa', '.netrc', '.pi', 'proj/sneaky']) assert.throws(() => checkShare(path.join(home, bad), { home }), undefined, bad);
   if (process.platform === 'darwin') for (const bad of ['.SSH', '.Pi/']) assert.throws(() => checkShare(path.join(home, bad), { home }), /protected/, bad);
   for (const bad of ['/', '/etc', '/usr/bin', path.dirname(home)]) assert.throws(() => checkShare(bad, { home }), undefined, bad);
 });
