@@ -12,7 +12,8 @@ export const DEFAULTS = {
   // mode: off | locked | ask | open   (internet, for new agents; `ih --net` overrides per agent)
   // mac:  off | listed | ask | all    (services on this computer; `ih --mac` overrides per agent)
   // lan: internal sites (e.g. "*.corp.example.com") that may resolve to private addresses. Still allowed or asked as usual.
-  network: { mode: 'ask', mac: 'ask', allow: [], lan: [], mac_ports: [], deny: DEFAULT_DENY, ports: [80, 443],
+  // ca_certs: extra .pem files the sandbox should trust, on top of what this Mac trusts.
+  network: { mode: 'ask', mac: 'ask', allow: [], lan: [], ca_certs: [], mac_ports: [], deny: DEFAULT_DENY, ports: [80, 443],
              upload_kb: 512, upload_window_min: 10, upload_overrides: {} },
   // Folders and files you chose to "always allow", per project: { "<project dir>": [{ path, mode }] }
   shares: {},

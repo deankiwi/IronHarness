@@ -58,7 +58,7 @@ test('a server starts with only its own secrets and settings, not your shell\'s'
   const secrets = fakeSecrets(new Map([['demo/DEMO_TOKEN', 's3cret']]));
   const { env, headers, missing } = serverEnv('demo', { secrets: ['DEMO_TOKEN', 'OTHER'], env: { URL: 'https://x' }, headers: { Authorization: 'Bearer ${DEMO_TOKEN}' } },
     { secrets, base: { PATH: '/bin', HOME: '/h', AWS_SECRET_ACCESS_KEY: 'no' } });
-  assert.deepEqual(env, { PATH: '/bin', HOME: '/h', URL: 'https://x', DEMO_TOKEN: 's3cret' });
+  assert.deepEqual(env, { PATH: '/bin', NODE_USE_SYSTEM_CA: '1', HOME: '/h', URL: 'https://x', DEMO_TOKEN: 's3cret' });
   assert.equal(headers.Authorization, 'Bearer s3cret');
   assert.deepEqual(missing, ['OTHER']);
 });

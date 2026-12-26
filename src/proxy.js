@@ -111,13 +111,14 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
     block: new Set(),
     ports: new Set((settings.ports || []).map(Number)),
     blockedPorts: new Set(),
+    lan: new Set(),        // sites you said may lead to a private address (as saved in network.lan)
     served: new Set(),     // ports on this computer that lead back into the sandbox (/sandbox serve)
     services: new Set(),   // IronHarness's own read-only filters you approved (Docker, Kubernetes)
     // What sensitive data this agent has read (an MCP server's name), or null. While set, only sites
     // already allowed pass, even with the internet "open": anything new asks, so nothing slips out unseen.
     guarded: null,
   };
-  const pending = new Map();      // id -> { id, host, port, mac, key, ts, waiters, timer }
+  const pending = new Map();      // id -> { id, host, port, mac, lan, key, ts, waiters, timer }
   const blocks = [];              // timestamps of recent refusals, for escalation + alerts
   let lastAlert = 0;
   const usage = new Map();        // host -> [{ ts, bytes }] bytes sent *to* the host
@@ -157,7 +158,10 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
     return me.mode === 'locked' ? { action: 'deny', reason: 'locked' } : { action: 'pending' };
   }
 
-  // Returns { action: 'allow'|'deny'|'pending', reason, addr?, mac? }
+  const lanAllowed = host => me.lan.has(host) || anyMatch(saved().lan, host);
+
+  // Returns { action: 'allow'|'deny'|'pending', reason, addr?, mac?, lan? }. `lan` is the private address
+  // a public-looking name leads to.
   async function evaluate(host, port) {
     // Nothing is looked up before it is allowed: a name can carry data to whoever runs its DNS.
     const r = rule(host, port);
@@ -168,30 +172,42 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
     try { addrs = net.isIP(host) ? [host] : await resolve(host); }
     catch { return { action: 'deny', reason: 'dns-fail' }; }
     if (!addrs.length) return { action: 'deny', reason: 'dns-fail' };
-    // DNS rebinding guard: a name must not quietly lead to this computer or, if public-looking, the LAN.
-    // Sites you listed under network.lan (your work's internal sites) may lead to the LAN, never to this computer.
-    if (!isLocalName(host) && !anyMatch(saved().lan, host) && addrs.some(isPrivateIP)) return { action: 'deny', reason: 'rebind' };
+    // DNS rebinding guard: a name must never lead to this computer, nor quietly, if public-looking, to the LAN.
+    // Your work's internal sites do lead there, so that is a question (or an entry under network.lan).
     if (addrs.some(isMyAddress)) return { action: 'deny', reason: 'rebind' };
-    return { action: 'allow', reason: me.mode, addr: addrs[0] };
+    const lan = isLocalName(host) ? undefined : addrs.find(isPrivateIP);
+    if (lan && !lanAllowed(host)) return me.mode === 'locked' ? { action: 'deny', reason: 'rebind' } : { action: 'pending', lan };
+    return { action: 'allow', reason: me.mode, addr: addrs[0], lan };
   }
 
   // Resolve a decision, waiting for the user if needed. Returns final decision.
   async function decideFor(host, port, onWait) {
-    const d = await evaluate(host, port);
-    if (d.action !== 'pending') return d;
+    let d = await evaluate(host, port), asked = null;
+    while (d.action === 'pending') {
+      const key = d.mac ? `mac:${port}` : d.lan ? `lan:${host}` : host;
+      if (key === asked) return { action: 'deny', reason: 'user-deny' };
+      asked = key;
+      const outcome = await answerTo(key, d, host, port, onWait);
+      if (outcome !== 'allowed') return { action: 'deny', reason: outcome };
+      // Evaluate again so the other checks (deny list, where the name leads) still apply.
+      d = await evaluate(host, port);
+    }
+    return d;
+  }
+
+  // Raise a question, or join the one already open. Resolves with 'allowed' or why not.
+  function answerTo(key, d, host, port, onWait) {
     return new Promise(res => {
-      const key = d.mac ? `mac:${port}` : host;
       let entry = [...pending.values()].find(e => e.key === key);
-      const waiter = { res, host, port };
       if (!entry) {
-        entry = { id: crypto.randomUUID(), key, host, port, mac: !!d.mac, ts: Date.now(), waiters: new Set([waiter]) };
+        entry = { id: crypto.randomUUID(), key, host, port, mac: !!d.mac, lan: d.lan, ts: Date.now(), waiters: new Set([res]) };
         entry.timer = setTimeout(() => finish(entry, 'pending-timeout'), pendingTimeoutMs);
         entry.timer.unref?.();
         pending.set(entry.id, entry);
-        log({ host, port, decision: 'pending' });
-        ev.emit('pending', { id: entry.id, host, port, mac: entry.mac, ts: entry.ts });
-      } else entry.waiters.add(waiter);
-      onWait?.(() => entry.waiters.delete(waiter));
+        log({ host, port, decision: 'pending', lan: d.lan });
+        ev.emit('pending', { id: entry.id, host, port, mac: entry.mac, lan: entry.lan, ts: entry.ts });
+      } else entry.waiters.add(res);
+      onWait?.(() => entry.waiters.delete(res));
     });
   }
 
@@ -199,20 +215,15 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
     if (!pending.delete(entry.id)) return;
     clearTimeout(entry.timer);
     ev.emit('resolved', { id: entry.id, host: entry.host, port: entry.port, decision: outcome });
-    for (const w of entry.waiters) {
-      if (outcome === 'allowed') {
-        // Re-evaluate so the other checks (rebinding, deny list) still apply.
-        evaluate(w.host, w.port).then(d => w.res(d.action === 'pending' ? { action: 'deny', reason: 'user-deny' } : d),
-          () => w.res({ action: 'deny', reason: 'dns-fail' }));
-      } else w.res({ action: 'deny', reason: outcome });
-    }
+    for (const res of entry.waiters) res(outcome);
   }
 
   /** action: 'session' (this agent), 'allow' (saved, every agent) or 'deny'. */
   function decide(id, action, { once = false } = {}) {
     const e = pending.get(id);
     if (!e) return false;
-    if (action === 'session') e.mac ? me.ports.add(e.port) : me.allow.add(e.host);
+    if (e.lan && action !== 'deny') action === 'session' ? me.lan.add(e.host) : store.update(p => { p.network.lan.push(e.host); });
+    else if (action === 'session') e.mac ? me.ports.add(e.port) : me.allow.add(e.host);
     else if (action === 'allow') save(e.mac ? `mac:${e.port}` : e.host, 'allow');
     else if (action === 'deny') { if (!once) e.mac ? me.blockedPorts.add(e.port) : me.block.add(e.host); }
     else throw new Error('bad action: ' + action);
@@ -237,7 +248,7 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
   function set(target, list, { always = false } = {}) {
     const { host, port } = parse(target);
     if (port) { me.ports.delete(port); me.blockedPorts.delete(port); }
-    else { me.allow.delete(host); me.block.delete(host); }
+    else { me.allow.delete(host); me.block.delete(host); if (!list) me.lan.delete(host); }
     if (always || !list) save(target, list);
     else if (port) (list === 'allow' ? me.ports : me.blockedPorts).add(port);
     else (list === 'allow' ? me.allow : me.block).add(host);
@@ -261,13 +272,13 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
   function recheck() {
     for (const t of [...tunnels]) {
       const r = rule(t.host, t.port);
-      if (r.action === 'pass' || r.action === 'allow') continue;
+      if ((r.action === 'pass' || r.action === 'allow') && (!t.lan || lanAllowed(t.host))) continue;
       tunnels.delete(t); t.client.destroy(); t.upstream.destroy();
       log({ host: t.host, port: t.port, decision: 'cut' });
     }
     for (const e of [...pending.values()]) {
       const r = rule(e.host, e.port);
-      if (r.action === 'pass' || r.action === 'allow') finish(e, 'allowed');
+      if (r.action === 'pass' || r.action === 'allow') { if (!e.lan || lanAllowed(e.host)) finish(e, 'allowed'); }
       else if (r.action === 'deny') finish(e, r.reason);
     }
     ev.emit('rules');
@@ -376,7 +387,7 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
       upstream.pipe(client); client.pipe(upstream);
     });
     upstream.once('error', () => { if (!client.destroyed && !client.bytesWritten) deny(client, 502, 'upstream'); else client.destroy(); });
-    const t = { host, port, client, upstream };
+    const t = { host, port, client, upstream, lan: d.lan };
     tunnels.add(t);
     client.on('data', c => addUpload(host, c.length));
     const done = () => { tunnels.delete(t); client.destroy(); upstream.destroy(); };
@@ -409,7 +420,7 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
     up.on('error', () => { if (!res.headersSent) { res.writeHead(502, { 'x-ih-reason': 'upstream' }); res.end(); } else res.destroy(); });
     req.on('data', c => addUpload(host, c.length));
     up.on('socket', s => {
-      const t = { host, port, client: req.socket, upstream: s };
+      const t = { host, port, client: req.socket, upstream: s, lan: d.lan };
       tunnels.add(t); s.once('close', () => tunnels.delete(t));
     });
     req.pipe(up);
@@ -463,5 +474,6 @@ export function saveRule(store, target, list) {
     n.deny = n.deny.filter(h => normHost(h) !== host);
     if (list === 'allow') n.allow.push(host);
     if (list === 'block') n.deny.push(host);
+    if (!list) n.lan = n.lan.filter(h => normHost(h) !== host);
   });
 }

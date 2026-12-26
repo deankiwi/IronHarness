@@ -395,9 +395,13 @@ Docker:    sandbox ── internal network ── gate
   not tool output, including from plain `pi` sessions in that folder. `"history": false` in `policy.json` turns it off.
 - Settings: `~/.ironharness/policy.json` (allowed and blocked sites, shares, upload limit, dictation, limits, MCP
   servers).
-- Work's internal sites (a public-looking name on a private address) are refused, so a site can't quietly lead
-  into your network. List the ones you trust under `network.lan`, e.g. `"lan": ["*.corp.example.com"]`. They are
-  still allowed or asked about as usual, and never reach your own computer.
+- Work's internal sites (a public-looking name on a private address) are a question of their own, so a site can't
+  quietly lead into your network. "Every agent from now on" saves the site under `network.lan`; add a wildcard there
+  to cover them all, e.g. `"lan": ["*.corp.example.com"]`. Locked agents are never asked, only refused. A name that
+  leads to your own computer is always refused.
+- Certificates your Mac trusts beyond the public ones (your company's, installed by IT) are trusted in the sandbox
+  and by MCP servers written in Node. For one that isn't in the Keychain, list its `.pem` file under
+  `network.ca_certs`.
 - Log: `~/.ironharness/log.jsonl`. One line per event, tagged with the agent and project: what each session started
   with, every command and file the agent used (not file contents), connections and your answers, shares, refusals
   and how much was sent to each site. Commands can contain secrets, so treat the log as private. It sits on your

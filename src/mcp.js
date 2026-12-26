@@ -300,7 +300,8 @@ const PASS_ENV = ['PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE
 
 /** The environment (or headers) a server is started with: its settings, plus its secrets from the Keychain. */
 export function serverEnv(name, cfg, { secrets = keychain, base = process.env } = {}) {
-  const env = Object.fromEntries(PASS_ENV.filter(k => base[k] !== undefined).map(k => [k, base[k]]));
+  // Node ignores the Keychain unless told, so a server couldn't reach sites your company signs itself.
+  const env = { ...Object.fromEntries(PASS_ENV.filter(k => base[k] !== undefined).map(k => [k, base[k]])), NODE_USE_SYSTEM_CA: '1' };
   const missing = [];
   const secret = {};
   for (const v of cfg.secrets || []) {

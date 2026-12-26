@@ -115,15 +115,33 @@ test('internal sites listed under network.lan may resolve to the LAN, never to y
   let addr = '10.255.255.1';
   const { agent, policy } = await setup(t, {}, { lookup: async () => [addr] });
   const open = await agent({ mode: 'open', mac: 'off' });
-  assert.equal(await open.try(site('wiki.corp.example.com')), 'rebind');
+  assert.equal(await open.try(site('wiki.corp.example.com')), 'pending-timeout', 'asked, even when open');
   policy.update(p => { p.network.lan = ['*.corp.example.com']; });
   assert.equal(await open.try(site('wiki.corp.example.com')), 'allowed');
-  assert.equal(await open.try(site('corp.example.com')), 'rebind', 'the pattern covers subdomains only');
+  assert.equal(await open.try(site('corp.example.com')), 'pending-timeout', 'the pattern covers subdomains only');
   addr = '127.0.0.1';
   assert.equal(await open.try(site('wiki.corp.example.com')), 'rebind');
   const locked = await agent({ mode: 'locked', mac: 'off' });
   addr = '10.255.255.1';
   assert.equal(await locked.try(site('wiki.corp.example.com')), 'locked', 'listing it does not allow it');
+  const given = await agent({ mode: 'locked', mac: 'off', allow: ['intranet.example.com'] });
+  assert.equal(await given.try(site('intranet.example.com')), 'rebind', 'locked never asks');
+});
+
+test('a site on your private network is its own question, and "always" saves it', async t => {
+  const { agent, policy } = await setup(t);
+  const host = 'confluence.example.com', proxy = await agent();
+  const asked = [];
+  proxy.on('pending', p => { asked.push(p.lan || p.host); proxy.decide(p.id, 'allow'); });
+  assert.equal(await proxy.try(site(host)), 'allowed');
+  assert.deepEqual(asked, [host, '10.255.255.1']);
+  assert.deepEqual(policy.get().network.lan, [host]);
+  proxy.removeAllListeners('pending');
+  const next = await agent(), again = answer(next, 'deny');
+  assert.equal(await next.try(site(host)), 'allowed', 'not asked again');
+  assert.deepEqual(again, []);
+  saveRule(policy, host, null);
+  assert.deepEqual(policy.get().network.lan, [], 'removing the site forgets both answers');
 });
 
 test('saved changes from elsewhere apply to running agents and cut open connections', async t => {

@@ -10,6 +10,7 @@ import { toolsFor } from './home.js';
 import { SANDBOXED_TOOLS, piDir, switchedOff, modelSwapped } from './pi.js';
 import { create as createProxy, isMacName, NET_MODES, MAC_MODES } from './proxy.js';
 import { createSandbox, imageCreated } from './sandbox.js';
+import { CERT_ENV, CERT_FILE, certBundle } from './certs.js';
 import { serve } from './serve.js';
 import { conversations, lookUp } from './history.js';
 import { createLatest, findUpdates, summary } from './updates.js';
@@ -76,6 +77,8 @@ Your tools (bash, read, write, edit) run inside a Linux container on the user's 
   tell them to type "/mcp install" in this folder. Mark tools that only read with annotations
   { readOnlyHint: true }; every other tool always needs the user's OK per call. Never hard-code tokens: the
   server reads them from environment variables, which the user fills in when installing it.
+- If a site's certificate isn't trusted, don't switch the check off (curl --insecure, verify=False and the like).
+  Tell the user which site and which issuer. The certificates their Mac trusts are already trusted here.
 - If something is refused, do not look for another route. Say what you needed and why, and let the user decide.
 - Do not send the user's files or code anywhere unless they asked for exactly that.
 - Do not open .env or other files of secrets unless the task needs it, and don't print what is in them.
@@ -103,7 +106,9 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
   const policy = createPolicy(paths, { agent: crypto.randomBytes(3).toString('hex'), project });
   const token = crypto.randomBytes(24).toString('hex');
   const proxy = createProxy({ store: policy, auth: token, settings: network });
-  const sandbox = createSandbox({ toolsDir: toolsFor(paths, project), limits: policy.get().limits, env,
+  // Work's internal sites are signed by certificates your company put on this Mac.
+  const certs = certBundle({ files: policy.get().network.ca_certs });
+  const sandbox = createSandbox({ toolsDir: toolsFor(paths, project), limits: policy.get().limits, env: certs.pem ? { ...env, ...CERT_ENV } : env,
     keepDir: path.join(paths.home, 'undone'),
     onRestore: (file, copy) => {
       policy.log({ type: 'restored', path: file, copy });
@@ -157,6 +162,8 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
     if (!ready) {
       ready = (async () => {
         await proxy.start();
+        if (certs.pem) await sandbox.provide({ [CERT_FILE]: certs.pem });
+        if (certs.failed.length) ui?.ui.notify(`Can't read these certificates from network.ca_certs: ${certs.failed.map(tilde).join(', ')}`, 'warning');
         sandbox.forward(proxy.openPorts());
         await sandbox.start({ port: proxy.port, token });
         // Access given with ih --docker / --kube applies from the start, without a question.
@@ -392,7 +399,7 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
 
   // ---------- network ----------
 
-  proxy.on('pending', ({ id, host, port, mac }) => {
+  proxy.on('pending', ({ id, host, port, mac, lan }) => {
     inTurn(async () => {
       if (!proxy.listPending().some(p => p.id === id)) return;
       if (!ui) return proxy.decide(id, 'deny', { once: true });
@@ -407,7 +414,8 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       const { guarded } = proxy.state();
       const note = guarded && !mac ? `\nThis agent has read data from ${clean(guarded)}, which you marked sensitive: anything sent there could include it.` : '';
       try {
-        const answer = await ask(`Let the agent connect to ${what}?${note}`, note ? [NO, YES] : [NO, YES, ALWAYS], { signal: gone.signal });
+        const question = lan ? `${clean(host)} is on your private network (${lan}), such as your work's internal sites. Let the agent connect?` : `Let the agent connect to ${what}?`;
+        const answer = await ask(`${question}${note}`, note ? [NO, YES] : [NO, YES, ALWAYS], { signal: gone.signal });
         if (gone.signal.aborted) return;
         if (answer === YES) proxy.decide(id, 'session');
         else if (answer === ALWAYS) {
