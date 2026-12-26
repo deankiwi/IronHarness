@@ -261,9 +261,15 @@ export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag(
   const dropEnvFile = () => { if (envDir) fs.rmSync(envDir, { recursive: true, force: true }); envDir = null; };
 
   const removeBox = async () => {
-    const old = box; box = null; startedKey = null;
-    if (!old) return;
-    await docker(['rm', '-f', `${name}-${generation}`]).catch(() => {});
+    startedKey = null;
+    if (!box) return;
+    const old = `${name}-${generation}`;
+    // Until it is really gone, something left running in it could still move folders about, so a
+    // failure only passes if there is no such container any more.
+    await docker(['rm', '-f', old]).catch(async e => {
+      if ((await docker(['ps', '-q', '--filter', `name=^/?${old}$`])).toString().trim()) throw e;
+    });
+    box = null;
   };
 
   const alive = c => c && c.exitCode === null && c.signalCode === null;
@@ -417,7 +423,7 @@ export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag(
 
     async stop() {
       const g = gate; gate = null; target = null;
-      await removeBox();
+      await removeBox().catch(() => { box = null; }); // without our heartbeat it ends by itself
       watch.stop();
       if (g) await docker(['rm', '-f', gateName]).catch(() => {});
       await docker(['network', 'rm', network]).catch(() => {});
