@@ -7,7 +7,7 @@ import { homePaths } from '../src/home.js';
 import { createPolicy } from '../src/policy.js';
 import { checkShare, cleanPath } from '../src/paths.js';
 import { unsafeProjectFiles } from '../src/guard.js';
-import { guards } from '../src/sandbox.js';
+import { guards, strayed } from '../src/sandbox.js';
 import { createWatch, harmlessChange } from '../src/protect.js';
 import { findPi, checkVersion, nodeProblem, unsafeFlag, chosenExtensions, switchedOff, modelSwapped } from '../src/pi.js';
 import { execFileSync } from 'node:child_process';
@@ -92,6 +92,17 @@ test('what git on your Mac would run is held read-only', t => {
   for (const p of ['.git/commondir', '.git/config', '.git/hooks', '.husky']) assert.ok(held.includes(p), p);
   assert.equal(fs.readFileSync(path.join(dir, '.git/commondir'), 'utf8'), '.\n');
   execFileSync('git', ['-C', dir, 'status']);
+});
+
+test('a share whose way there was swapped for a link is not mounted again', t => {
+  const dir = tmp(); t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const app = path.join(dir, 'packages/app'), other = path.join(dir, 'other'), gone = path.join(dir, 'gone');
+  fs.mkdirSync(app, { recursive: true });
+  fs.mkdirSync(path.join(other, 'app'), { recursive: true });
+  assert.deepEqual(strayed([dir, app]), []);
+  fs.renameSync(path.join(dir, 'packages'), path.join(dir, 'old'));
+  fs.symlinkSync(other, path.join(dir, 'packages'));
+  assert.deepEqual(strayed([dir, app, gone]), [app, gone]);
 });
 
 test('flags that would step outside the sandbox are refused', () => {

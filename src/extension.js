@@ -110,6 +110,12 @@ export function createExtension({ piSdk, tui, paths, project, repo = null, env =
       const text = `IronHarness put ${clean(file)} back: it changed while the agent was running, in a way that can make your Mac run commands.` +
         (copy ? ` The changed version is in ${clean(copy)}.` : '');
       ui ? ui.ui.notify(text, 'warning') : console.error(`ironharness: ${text}`);
+    },
+    onStray: p => {
+      policy.log({ type: 'share', path: p, mode: 'off', why: 'moved or replaced by a link' });
+      const text = `${tilde(p)} is no longer shared: it was moved or replaced by a link while the agent was running.`;
+      ui ? ui.ui.notify(text, 'warning') : console.error(`ironharness: ${text}`);
+      footer();
     } });
   // Names dictation should expect, and the opt-in correction of what it heard (see correct.js).
   let current = null; // the session's ctx, with or without a terminal

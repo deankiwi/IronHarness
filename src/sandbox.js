@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { within } from './paths.js';
+import { realPath, within } from './paths.js';
 import { createWatch } from './protect.js';
 import { PIPE } from './serve.js';
 
@@ -205,8 +205,14 @@ export function guards(dir) {
   return Object.assign([...modes], { watch });
 }
 
+/**
+ * Shared paths that are gone, or now lead somewhere else. Docker follows links when it mounts, and an
+ * agent that can write to a folder above a share can swap what is on the way to it for a link.
+ */
+export const strayed = mounts => mounts.filter(p => { try { return realPath(p) !== p; } catch { return true; } });
+
 /** One session's sandbox. `mounts` are host paths that appear at the same path inside. */
-export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag(), keepDir, onRestore }) {
+export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag(), keepDir, onRestore, onStray = () => {} }) {
   const watch = createWatch({ keepDir, onRestore });
   const id = crypto.randomBytes(3).toString('hex');
   const name = `ih-box-${id}`, gateName = `ih-gate-${id}`, network = `ih-net-${id}`;
@@ -304,6 +310,13 @@ export function createSandbox({ toolsDir, limits = {}, env = {}, tag = imageTag(
       if (alive(box) && startedKey === mountKey()) return;
       if (active) await new Promise(r => idle.push(r));
       await removeBox();
+      // Only now: with the old container gone, the agent can't change them again before they are mounted.
+      const [main] = mounts.keys();
+      for (const p of strayed([...mounts.keys()])) {
+        if (p === main) throw new Error(`${p} was moved or replaced by a link while the agent was running, so it is no longer shared. Check that folder, then start ih again.`);
+        mounts.delete(p);
+        onStray(p);
+      }
       const key = mountKey();
       generation++;
       try { box = await attached(`${name}-${generation}`, runArgs(), 'ready'); }
