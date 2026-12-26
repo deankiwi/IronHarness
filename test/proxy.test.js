@@ -121,6 +121,8 @@ test('internal sites listed under network.lan may resolve to the LAN, never to y
   assert.equal(await open.try(site('corp.example.com')), 'pending-timeout', 'the pattern covers subdomains only');
   addr = '127.0.0.1';
   assert.equal(await open.try(site('wiki.corp.example.com')), 'rebind');
+  addr = '169.254.169.254';
+  assert.equal(await open.try(site('wiki.corp.example.com')), 'rebind', 'nor to where cloud machines keep logins');
   const locked = await agent({ mode: 'locked', mac: 'off' });
   addr = '10.255.255.1';
   assert.equal(await locked.try(site('wiki.corp.example.com')), 'locked', 'listing it does not allow it');

@@ -38,6 +38,8 @@ const LAN = new net.BlockList();
 for (const [a, p] of [['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
   ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.168.0.0', 16]]) LAN.addSubnet(a, p, 'ipv4');
 for (const [a, p] of [['::1', 128], ['::', 128], ['fc00::', 7], ['fe80::', 10]]) LAN.addSubnet(a, p, 'ipv6');
+const LINK_LOCAL = new net.BlockList();
+LINK_LOCAL.addSubnet('169.254.0.0', 16, 'ipv4'); LINK_LOCAL.addSubnet('fe80::', 10, 'ipv6');
 const LOOPBACK = new net.BlockList();
 LOOPBACK.addSubnet('127.0.0.0', 8, 'ipv4'); LOOPBACK.addSubnet('0.0.0.0', 8, 'ipv4');
 LOOPBACK.addAddress('::1', 'ipv6'); LOOPBACK.addAddress('::', 'ipv6');
@@ -50,6 +52,7 @@ const inList = (list, ip) => {
   return list.check(ip, fam === 4 ? 'ipv4' : 'ipv6');
 };
 export const isPrivateIP = ip => inList(LAN, ip);
+const isLinkLocal = ip => inList(LINK_LOCAL, ip);
 /** Is this address this computer: loopback or one of its own interfaces? */
 export const isMyAddress = ip => {
   if (inList(LOOPBACK, ip)) return true;
@@ -175,6 +178,8 @@ export function create({ store, settings = {}, pendingTimeoutMs = PENDING_MS, wa
     // DNS rebinding guard: a name must never lead to this computer, nor quietly, if public-looking, to the LAN.
     // Your work's internal sites do lead there, so that is a question (or an entry under network.lan).
     if (addrs.some(isMyAddress)) return { action: 'deny', reason: 'rebind' };
+    // Nor to a link-local address: no internal site lives there, but cloud machines hand out logins on one.
+    if (!isLocalName(host) && addrs.some(isLinkLocal)) return { action: 'deny', reason: 'rebind' };
     const lan = isLocalName(host) ? undefined : addrs.find(isPrivateIP);
     if (lan && !lanAllowed(host)) return me.mode === 'locked' ? { action: 'deny', reason: 'rebind' } : { action: 'pending', lan };
     return { action: 'allow', reason: me.mode, addr: addrs[0], lan };
